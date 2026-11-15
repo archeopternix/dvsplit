@@ -1,4 +1,4 @@
-package main
+package media
 
 import (
 	"bytes"
@@ -21,7 +21,10 @@ type aviPacket struct {
 	offset, size, position int64 // Position is a video frame number or audio byte position.
 }
 
-type pcmFormat struct{ rate, align uint32 }
+type pcmFormat struct {
+	rate, align uint32
+	rounding    int // -1 floors, 0 rounds to nearest (ties up), 1 ceilings.
+}
 
 type aviSegment struct {
 	first, end   int
@@ -31,8 +34,10 @@ type aviSegment struct {
 	durations    []uint32
 }
 
-type aviOutputPlan struct {
-	source                  *aviReader
+// OutputPlan retains validated packet references for one lossless export.
+// Its source must remain open until Export completes.
+type OutputPlan struct {
+	source                  *Source
 	packets                 []aviPacket
 	pcm                     []pcmFormat
 	lengths, largest        []uint32
@@ -42,21 +47,21 @@ type aviOutputPlan struct {
 	openDML                 bool
 }
 
-func audioBoundary(frame int64, rate uint32, profile dvProfile) (int64, error) {
-	if frame < 0 || profile.rate == 0 || profile.scale == 0 {
+func audioBoundary(frame int64, rate uint32, profile Profile, rounding int) (int64, error) {
+	if frame < 0 || profile.Rate == 0 || profile.Scale == 0 {
 		return 0, fmt.Errorf("invalid audio boundary timing")
 	}
-	hi, lo := bits.Mul64(uint64(frame), uint64(profile.scale))
+	hi, lo := bits.Mul64(uint64(frame), uint64(profile.Scale))
 	if hi != 0 {
 		return 0, fmt.Errorf("audio boundary overflow")
 	}
 	hi, lo = bits.Mul64(lo, uint64(rate))
-	denominator := uint64(profile.rate)
+	denominator := uint64(profile.Rate)
 	if hi >= denominator {
 		return 0, fmt.Errorf("audio boundary overflow")
 	}
 	quotient, remainder := bits.Div64(hi, lo, denominator)
-	if remainder*2 >= denominator {
+	if (rounding == 0 && remainder*2 >= denominator) || (rounding > 0 && remainder != 0) {
 		if quotient == math.MaxUint64 {
 			return 0, fmt.Errorf("audio boundary overflow")
 		}
@@ -68,7 +73,29 @@ func audioBoundary(frame int64, rate uint32, profile dvProfile) (int64, error) {
 	return int64(quotient), nil
 }
 
-func (a *aviReader) writerAudioFormats() ([]pcmFormat, error) {
+// A source may itself be an interval whose sample count differs from nearest
+// rounding. Choose one rule for all its boundaries, preserving both endpoints.
+func audioRounding(samples, frames int64, rate uint32, profile Profile) (int, error) {
+	nearest, err := audioBoundary(frames, rate, profile, 0)
+	if err != nil {
+		return 0, err
+	}
+	if samples == nearest {
+		return 0, nil
+	}
+	for _, rounding := range []int{-1, 1} {
+		boundary, err := audioBoundary(frames, rate, profile, rounding)
+		if err != nil {
+			return 0, err
+		}
+		if samples == boundary {
+			return rounding, nil
+		}
+	}
+	return 0, fmt.Errorf("sample count differs from video duration by at least one sample")
+}
+
+func (a *Source) writerAudioFormats() ([]pcmFormat, error) {
 	if !a.retain || len(a.packetRefs) == 0 {
 		return nil, fmt.Errorf("writer requires retained packet references")
 	}
@@ -122,19 +149,20 @@ func (a *aviReader) writerAudioFormats() ([]pcmFormat, error) {
 			uint64(byteRate) != uint64(rate)*uint64(align) || uint64(s.rate) != uint64(s.scale)*uint64(rate) || u32(s.header[44:]) != align {
 			return nil, fmt.Errorf("audio stream %02d: inconsistent PCM format or stream timing", id)
 		}
-		expected, err := audioBoundary(a.streams[a.video].packets, rate, a.profile)
-		if err != nil {
-			return nil, err
-		}
-		if s.bytes%int64(align) != 0 || s.bytes/int64(align) != int64(s.length) || s.bytes/int64(align) != expected {
+		if s.bytes%int64(align) != 0 || s.bytes/int64(align) != int64(s.length) {
 			return nil, fmt.Errorf("audio stream %02d: sample count does not establish video alignment", id)
 		}
-		formats[id] = pcmFormat{rate, align}
+		rounding, err := audioRounding(s.bytes/int64(align), a.streams[a.video].packets, rate, a.profile)
+		if err != nil {
+			return nil, fmt.Errorf("audio stream %02d: %w", id, err)
+		}
+		formats[id] = pcmFormat{rate, align, rounding}
 	}
 	return formats, nil
 }
 
-func planAVI(a *aviReader, start, end, segmentLimit int64) (*aviOutputPlan, error) {
+// Plan prepares a frame interval without writing; zero segmentLimit uses 1 GiB.
+func (a *Source) Plan(start, end, segmentLimit int64) (*OutputPlan, error) {
 	if start < 0 || end <= start || end > a.streams[a.video].packets {
 		return nil, fmt.Errorf("invalid output frame interval [%d, %d)", start, end)
 	}
@@ -144,11 +172,11 @@ func planAVI(a *aviReader, start, end, segmentLimit int64) (*aviOutputPlan, erro
 	}
 	starts, ends := make([]int64, len(a.streams)), make([]int64, len(a.streams))
 	for _, id := range a.audio {
-		starts[id], err = audioBoundary(start, formats[id].rate, a.profile)
+		starts[id], err = audioBoundary(start, formats[id].rate, a.profile, formats[id].rounding)
 		if err != nil {
 			return nil, err
 		}
-		ends[id], err = audioBoundary(end, formats[id].rate, a.profile)
+		ends[id], err = audioBoundary(end, formats[id].rate, a.profile, formats[id].rounding)
 		if err != nil {
 			return nil, err
 		}
@@ -180,7 +208,7 @@ func planAVI(a *aviReader, start, end, segmentLimit int64) (*aviOutputPlan, erro
 
 func chunkBytes(size int64) int64 { return 8 + size + (size & 1) }
 
-func (p *aviOutputPlan) headers() (int64, error) {
+func (p *OutputPlan) headers() (int64, error) {
 	size := int64(12) + chunkBytes(p.source.mainChunk.size)
 	for _, s := range p.source.streams {
 		streamSize := int64(12) + chunkBytes(s.headerChunk.size) + chunkBytes(s.formatChunk.size)
@@ -210,14 +238,14 @@ func (p *aviOutputPlan) headers() (int64, error) {
 	return size, nil
 }
 
-func layoutAVI(a *aviReader, packets []aviPacket, formats []pcmFormat, limit int64) (*aviOutputPlan, error) {
+func layoutAVI(a *Source, packets []aviPacket, formats []pcmFormat, limit int64) (*OutputPlan, error) {
 	if limit == 0 {
 		limit = 1 << 30
 	}
 	if limit < 1 || limit > 1<<30 || len(formats) != len(a.streams) {
 		return nil, fmt.Errorf("invalid writer configuration")
 	}
-	p := &aviOutputPlan{source: a, packets: packets, pcm: formats, limit: limit,
+	p := &OutputPlan{source: a, packets: packets, pcm: formats, limit: limit,
 		lengths: make([]uint32, len(a.streams)), largest: make([]uint32, len(a.streams))}
 	mediaBytes := int64(0)
 	for _, packet := range packets {
@@ -237,7 +265,7 @@ func layoutAVI(a *aviReader, packets []aviPacket, formats []pcmFormat, limit int
 		}
 		units := int64(1)
 		if packet.stream == a.video {
-			if packet.offset != original.offset || packet.size != int64(a.profile.frameSize) {
+			if packet.offset != original.offset || packet.size != int64(a.profile.FrameSize) {
 				return nil, fmt.Errorf("output must contain complete DV frames")
 			}
 		} else {
@@ -262,13 +290,8 @@ func layoutAVI(a *aviReader, packets []aviPacket, formats []pcmFormat, limit int
 			return nil, fmt.Errorf("output stream %02d would be empty", id)
 		}
 		if id != a.video {
-			expected, err := audioBoundary(int64(p.lengths[a.video]), formats[id].rate, a.profile)
-			if err != nil {
-				return nil, err
-			}
-			// Interval rounding can differ from zero-origin rounding by one sample.
-			if delta := int64(length) - expected; delta < -1 || delta > 1 {
-				return nil, fmt.Errorf("output stream %02d duration does not match video", id)
+			if _, err := audioRounding(int64(length), int64(p.lengths[a.video]), formats[id].rate, a.profile); err != nil {
+				return nil, fmt.Errorf("output stream %02d duration does not match video: %w", id, err)
 			}
 		}
 	}
@@ -348,7 +371,7 @@ func layoutAVI(a *aviReader, packets []aviPacket, formats []pcmFormat, limit int
 type aviWriter struct {
 	ctx             context.Context
 	f               *os.File
-	plan            *aviOutputPlan
+	plan            *OutputPlan
 	offset          int64
 	err             error
 	buffer          []byte
@@ -409,6 +432,21 @@ func (w *aviWriter) copy(offset, size int64, digest hash.Hash) {
 	}
 }
 
+func (w *aviWriter) copyFrame(packet aviPacket) {
+	if w.err != nil {
+		return
+	}
+	b := w.buffer[:packet.size]
+	if w.err = w.plan.source.read(b, packet.offset); w.err != nil {
+		return
+	}
+	if w.err = validateDVFrame(b, packet.position, packet.offset); w.err != nil {
+		return
+	}
+	_, _ = w.hashes[packet.stream].Write(b)
+	w.write(b)
+}
+
 func (w *aviWriter) sourceChunk(c aviChunk, prefix []byte) {
 	w.chunk(c.id, c.size)
 	w.write(prefix)
@@ -418,12 +456,12 @@ func (w *aviWriter) sourceChunk(c aviChunk, prefix []byte) {
 	}
 }
 
-func (p *aviOutputPlan) indexOffset(segment aviSegment, stream int) int64 {
+func (p *OutputPlan) indexOffset(segment aviSegment, stream int) int64 {
 	offset := segment.offset + 24 + segment.mediaBytes
 	if segment.first == 0 {
 		offset += p.headerSize
 	}
-	for id := 0; id < stream; id++ {
+	for id := range stream {
 		if segment.counts[id] != 0 {
 			offset += 32 + 8*int64(segment.counts[id])
 		}
@@ -431,7 +469,7 @@ func (p *aviOutputPlan) indexOffset(segment aviSegment, stream int) int64 {
 	return offset
 }
 
-func (p *aviOutputPlan) packetID(stream int) string {
+func (p *OutputPlan) packetID(stream int) string {
 	suffix := "wb"
 	if stream == p.source.video {
 		suffix = "dc"
@@ -448,7 +486,7 @@ func (w *aviWriter) headers() {
 	w.chunk("LIST", hdrlSize-8)
 	w.write([]byte("hdrl"))
 	main := bytes.Clone(a.main)
-	binary.LittleEndian.PutUint32(main, uint32((uint64(a.profile.scale)*1000000+uint64(a.profile.rate)/2)/uint64(a.profile.rate)))
+	binary.LittleEndian.PutUint32(main, uint32((uint64(a.profile.Scale)*1000000+uint64(a.profile.Rate)/2)/uint64(a.profile.Rate)))
 	binary.LittleEndian.PutUint32(main[12:], 0x810|u32(main[12:])&0x100)
 	binary.LittleEndian.PutUint32(main[16:], 0)
 	binary.LittleEndian.PutUint32(main[20:], 0)
@@ -524,7 +562,7 @@ func (w *aviWriter) headers() {
 	}
 }
 
-func (p *aviOutputPlan) write(ctx context.Context, f *os.File) ([][]byte, error) {
+func (p *OutputPlan) write(ctx context.Context, f *os.File) ([][]byte, error) {
 	if sourceFile, ok := p.source.r.(*os.File); ok {
 		input, err := sourceFile.Stat()
 		if err != nil {
@@ -578,7 +616,11 @@ func (p *aviOutputPlan) write(ctx context.Context, f *os.File) ([][]byte, error)
 			packet := p.packets[n]
 			w.chunk(p.packetID(packet.stream), packet.size)
 			w.packetOffsets[n] = w.offset
-			w.copy(packet.offset, packet.size, w.hashes[packet.stream])
+			if packet.stream == p.source.video {
+				w.copyFrame(packet)
+			} else {
+				w.copy(packet.offset, packet.size, w.hashes[packet.stream])
+			}
 			if packet.size&1 != 0 {
 				w.write([]byte{0})
 			}
@@ -668,7 +710,7 @@ func (p *aviOutputPlan) write(ctx context.Context, f *os.File) ([][]byte, error)
 	return digests, nil
 }
 
-func (p *aviOutputPlan) verify(ctx context.Context, f *os.File, digests [][]byte) error {
+func (p *OutputPlan) verify(ctx context.Context, f *os.File, digests [][]byte) error {
 	a, err := readAVI(ctx, f, p.source.yearStart, nil, true)
 	if err != nil {
 		return fmt.Errorf("read completed output: %w", err)
@@ -741,7 +783,7 @@ func (p *aviOutputPlan) verify(ctx context.Context, f *os.File, digests [][]byte
 	return nil
 }
 
-func (p *aviOutputPlan) equalChunk(a *aviReader, output, source aviChunk, skip int64, buffer []byte) error {
+func (p *OutputPlan) equalChunk(a *Source, output, source aviChunk, skip int64, buffer []byte) error {
 	if output.id != source.id || output.size != source.size {
 		return fmt.Errorf("output %q configuration chunk differs", source.id)
 	}
@@ -764,7 +806,8 @@ func (p *aviOutputPlan) equalChunk(a *aviReader, output, source aviChunk, skip i
 	return nil
 }
 
-func checkDestination(destination string, source os.FileInfo, overwrite bool) error {
+// CheckDestination rejects source aliases and unsafe or conflicting destinations.
+func (a *Source) CheckDestination(destination string, overwrite bool) error {
 	info, err := os.Lstat(destination)
 	if os.IsNotExist(err) {
 		return nil
@@ -775,7 +818,7 @@ func checkDestination(destination string, source os.FileInfo, overwrite bool) er
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("destination is not a regular file: %s", destination)
 	}
-	if os.SameFile(info, source) {
+	if os.SameFile(info, a.info) {
 		return fmt.Errorf("destination aliases source: %s", destination)
 	}
 	if !overwrite {
@@ -784,9 +827,9 @@ func checkDestination(destination string, source os.FileInfo, overwrite bool) er
 	return nil
 }
 
-// export publishes only a verified output; existing files remain until replacement.
-func (p *aviOutputPlan) export(ctx context.Context, destination string, overwrite bool) (err error) {
-	if err := checkDestination(destination, p.source.info, overwrite); err != nil {
+// Export publishes only a verified output; existing files remain until replacement.
+func (p *OutputPlan) Export(ctx context.Context, destination string, overwrite bool) (err error) {
+	if err := p.source.CheckDestination(destination, overwrite); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(destination), ".dvsplit-*.tmp")
@@ -834,7 +877,7 @@ func (p *aviOutputPlan) export(ctx context.Context, destination string, overwrit
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := checkDestination(destination, p.source.info, overwrite); err != nil {
+	if err := p.source.CheckDestination(destination, overwrite); err != nil {
 		return err
 	}
 	if overwrite {

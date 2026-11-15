@@ -7,7 +7,7 @@ Requires Go 1.27 or newer. Uses only the standard library, without CGO or extern
 runtime tools. Windows is the primary platform; the implementation uses portable Go.
 
 ```powershell
-go build -o dvsplit.exe .
+go build -o dvsplit.exe ./cmd/dvsplit
 .\dvsplit.exe inspect "D:\DV\Tape001.avi"
 .\dvsplit.exe inspect --year-start 1980 "D:\DV\Tape001.avi"
 .\dvsplit.exe scan "D:\DV\Tape001.avi"
@@ -18,6 +18,12 @@ go build -o dvsplit.exe .
 .\dvsplit.exe --help
 ```
 
+For development, use `go run ./cmd/dvsplit <command> [options]`.
+The entrypoint and CLI live in `cmd/dvsplit/`. Three internal packages contain
+the implementation: `media` reads, validates, writes, and verifies AVI/DV;
+`scenes` detects and merges frame intervals; `app` coordinates workflows and
+owns source handles. CLI rendering stays in `cmd/dvsplit/`.
+
 Inspection supports PAL (720x576, 25/1) and NTSC (720x480,
 30000/1001) DVSD, AVI Type-1 and Type-2, and multiple OpenDML RIFF/AVIX segments.
 The inspector reports container and stream details, frame count, DV frame size,
@@ -26,9 +32,11 @@ and index information. Files are opened read-only.
 Inspection traverses media chunk headers using 64-bit offsets and bounded reads;
 it does not load whole files or frames into memory. It checks each video packet's
 size and reads metadata regions in every DIF sequence, validating their header,
-subcode, VAUX, and AAUX block identifiers and system flags. It identifies the first
-frame's DV25 VAUX source profile and compares it with AVI dimensions and rational
-timing; subsequent source packs, where present, must agree. This is format and
+subcode, VAUX, and AAUX block identifiers and system flags. It establishes the DV25
+profile from the first available validated VAUX source pack and compares it with
+AVI dimensions and rational timing. The first frame may lack that pack, but at
+least one frame must supply it; all present source packs and frame profiles must
+agree. This is format and
 metadata inspection, not validation of every DIF block or compressed payload.
 
 Legacy `idx1`, OpenDML superindexes, and standard indexes are checked for supported
@@ -138,6 +146,10 @@ AVI type, stream order, full stream configuration, and recognized `INFO`, `strn`
 `strd`, and `vprp` metadata. It rebuilds container headers and indexes; source
 padding, old indexes, and other optional container chunks are not copied. DV
 payloads and their embedded metadata/audio are never decoded, repaired, or edited.
+During export, every buffered DV frame's 150 DIF block identifiers per sequence
+are checked. Structural failures identify the original frame, byte offset,
+sequence, and block. Status/concealment flags are preserved, including those in
+the sample's three trailing frames without recording metadata.
 
 Small outputs use classic AVI with `idx1`; larger outputs use OpenDML with
 per-stream standard/superindexes and RIFF/AVIX segments capped at 1 GiB, including
@@ -147,11 +159,14 @@ Values that cannot be represented safely in AVI headers produce errors.
 Type-2 output supports PCM and extensible PCM with the PCM subtype. It requires
 consistent channels, bit depths, sample rate, channel mask, block alignment, byte
 rate, sample counts, and AVI timing, with zero stream starts and preroll. Other
-audio formats or ambiguous timing fail explicitly. Frame boundaries map to nearest
-sample positions using rational timing, with ties rounded upward. Adjacent intervals
-share exactly the same boundary, preventing omitted or duplicated samples; an
-interval's audio duration can differ from its video duration by at most one sample.
-Source audio totals must match the rounded whole-source endpoint.
+audio formats or ambiguous timing fail explicitly. Source sample totals must match
+both the payload and declared length and differ from exact rational video duration
+by strictly less than one sample. Boundaries use nearest rounding, with ties upward,
+when it matches the source endpoint; otherwise they consistently use floor or
+ceiling rounding to preserve that endpoint. Adjacent intervals share the same
+boundary, preventing omitted or duplicated samples. Every interval's audio duration
+differs from its video duration by less than one sample, and exported NTSC intervals
+can be reopened and split again under the same validation rules.
 
 Output is written to a temporary file in the destination directory, finalized,
 flushed, reopened, and checked for stream configuration, lengths, packet order,
@@ -211,7 +226,7 @@ first normal launch creates 11 AVI files; later launches refuse matching targets
 Development checks:
 
 ```powershell
-gofmt -w main.go cli.go avi.go aviwrite.go dv.go scenes.go split.go
+gofmt -w cmd internal
 go build ./...
 go vet ./...
 ```
@@ -260,11 +275,22 @@ interoperability remains unvalidated. mpv was used only for manual verification;
 the application has no external runtime dependency. Temporary harness/media are
 removed after verification; no automated tests are added.
 
+Phase 6 manual probes also checked PAL/NTSC sample-boundary arithmetic at 32,
+44.1, and 48 kHz, synthetic NTSC export/reopen/re-export, missing first-frame VAUX
+source packs, missing/inconsistent profiles, corrupt video DIF IDs, and rejection
+of audio discrepancies of one sample or more. Metadata probes covered duplicate
+and conflicting packs, invalid calendar/BCD/drop-frame labels, gaps and resumed
+boundaries, resets, midnight wraps, and NTSC drop-frame minute transitions.
+Index-free traversal, corrupt optional indexes, truncated chunks, invalid container
+bounds, cancellation, and destination races were checked. After the package move,
+sample inspection/scan/dry-run output matched the baseline, all 11 scene exports
+passed concatenated payload hashes, and the synthetic output over 4 GiB passed
+readback and verification again. Temporary manual probes were removed.
+
 Real-world NTSC, Type-1, extensible PCM, multiple separate audio streams, and large
-camera-source files remain unvalidated. NTSC sample-boundary arithmetic was checked
-without NTSC media. This sample does not validate NTSC drop-frame scene detection,
-every malformed-metadata case, metadata-gap resumption, midnight/timecode wraps, or
-long-running playback synchronization across all supported sources.
+camera-source files remain unvalidated. Synthetic structure and metadata probes
+do not establish decoder interoperability or long-running playback synchronization
+for those sources; the real PAL Type-2 sample remains the primary media validation.
 
 Format references: [Microsoft AVI RIFF reference](https://learn.microsoft.com/en-us/windows/win32/directshow/avi-riff-file-reference)
 and [DV data in AVI](https://learn.microsoft.com/en-us/windows/win32/directshow/dv-data-in-the-avi-file-format).

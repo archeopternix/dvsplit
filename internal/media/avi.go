@@ -1,4 +1,4 @@
-package main
+package media
 
 import (
 	"context"
@@ -26,8 +26,9 @@ type aviStream struct {
 	extra                []aviChunk
 	packets, bytes       int64
 	first                aviChunk
-	metadata             dvSummary
-	detector             *sceneDetector
+	metadata             MetadataSummary
+	profile              Profile
+	sourceProfile        bool
 	hasHeader, hasFormat bool
 }
 
@@ -38,7 +39,8 @@ type aviIndex struct {
 	stream int
 }
 
-type aviReader struct {
+// Source owns a validated AVI handle and optional packet references until Close.
+type Source struct {
 	ctx              context.Context
 	r                io.ReaderAt
 	size             int64
@@ -51,11 +53,11 @@ type aviReader struct {
 	dmlFrames        uint32
 	video, dvType    int
 	audio            []int
-	profile          dvProfile
+	profile          Profile
 	indexDescription string
 	warnings         []string
 	yearStart        int
-	scan             *scanOptions
+	visit            func(Frame) error
 	retain           bool
 	packetRefs       []aviPacket
 	mainChunk        aviChunk
@@ -64,7 +66,7 @@ type aviReader struct {
 }
 
 // readAVI leaves the source handle owned by the caller.
-func readAVI(ctx context.Context, f *os.File, yearStart int, scan *scanOptions, retain bool) (*aviReader, error) {
+func readAVI(ctx context.Context, f *os.File, yearStart int, visit func(Frame) error, retain bool) (*Source, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat source: %w", err)
@@ -72,7 +74,7 @@ func readAVI(ctx context.Context, f *os.File, yearStart int, scan *scanOptions, 
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("source must be a regular AVI file")
 	}
-	a := &aviReader{ctx: ctx, r: f, size: info.Size(), video: -1, yearStart: yearStart, scan: scan, retain: retain, info: info}
+	a := &Source{ctx: ctx, r: f, size: info.Size(), video: -1, yearStart: yearStart, visit: visit, retain: retain, info: info}
 	for pos := int64(0); pos < a.size; {
 		c, err := a.chunk(pos, a.size)
 		if err != nil {
@@ -108,21 +110,21 @@ func readAVI(ctx context.Context, f *os.File, yearStart int, scan *scanOptions, 
 	if v.packets == 0 {
 		return nil, fmt.Errorf("DV stream contains no frames")
 	}
-	p, err := readDVProfile(a.r, v.first.offset, uint32(v.first.size))
-	if err != nil {
-		return nil, fmt.Errorf("DV frame at offset %d: %w", v.first.offset, err)
+	if !v.sourceProfile {
+		return nil, fmt.Errorf("cannot establish DV25 profile: VAUX source pack missing from all frames")
 	}
+	p := v.profile
 	a.profile = p
-	if uint64(v.rate)*uint64(p.scale) != uint64(p.rate)*uint64(v.scale) {
-		return nil, fmt.Errorf("AVI frame rate %d/%d disagrees with %s DV (%d/%d)", v.rate, v.scale, p.system, p.rate, p.scale)
+	if uint64(v.rate)*uint64(p.Scale) != uint64(p.Rate)*uint64(v.scale) {
+		return nil, fmt.Errorf("AVI frame rate %d/%d disagrees with %s DV (%d/%d)", v.rate, v.scale, p.System, p.Rate, p.Scale)
 	}
-	if u32(a.main[32:]) != p.width || u32(a.main[36:]) != p.height {
-		return nil, fmt.Errorf("AVI main dimensions disagree with %s DV (%dx%d)", p.system, p.width, p.height)
+	if u32(a.main[32:]) != p.Width || u32(a.main[36:]) != p.Height {
+		return nil, fmt.Errorf("AVI main dimensions disagree with %s DV (%dx%d)", p.System, p.Width, p.Height)
 	}
-	if v.kind == "vids" && (u32(v.format[4:]) != p.width || u32(v.format[8:]) != p.height) {
+	if v.kind == "vids" && (u32(v.format[4:]) != p.Width || u32(v.format[8:]) != p.Height) {
 		return nil, fmt.Errorf("AVI video format dimensions disagree with DV profile")
 	}
-	if v.bytes != v.packets*int64(p.frameSize) {
+	if v.bytes != v.packets*int64(p.FrameSize) {
 		return nil, fmt.Errorf("DV packet sizes disagree with profile")
 	}
 	if int64(v.length) != v.packets {
@@ -137,17 +139,6 @@ func readAVI(ctx context.Context, f *os.File, yearStart int, scan *scanOptions, 
 		a.warnings = append(a.warnings, fmt.Sprintf("container declares %d frames; traversed %d", declared, v.packets))
 	}
 	a.inspectIndexes()
-	if a.scan != nil {
-		if err := v.detector.finish(v.packets); err != nil {
-			return nil, err
-		}
-		if a.scan.mode != "timecode" && v.detector.recordedFrames == 0 {
-			a.warnings = append(a.warnings, "no complete recording date/time; datecode detection unavailable")
-		}
-		if a.scan.mode != "datecode" && v.detector.timecodeFrames == 0 {
-			a.warnings = append(a.warnings, "no valid SMPTE timecode; timecode detection unavailable")
-		}
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -156,7 +147,7 @@ func readAVI(ctx context.Context, f *os.File, yearStart int, scan *scanOptions, 
 
 func u32(b []byte) uint32 { return binary.LittleEndian.Uint32(b) }
 
-func (a *aviReader) read(b []byte, offset int64) error {
+func (a *Source) read(b []byte, offset int64) error {
 	if err := a.ctx.Err(); err != nil {
 		return err
 	}
@@ -169,7 +160,7 @@ func (a *aviReader) read(b []byte, offset int64) error {
 	return nil
 }
 
-func (a *aviReader) chunk(pos, end int64) (aviChunk, error) {
+func (a *Source) chunk(pos, end int64) (aviChunk, error) {
 	var b [8]byte
 	if pos < 0 || end > a.size || end-pos < 8 {
 		return aviChunk{}, fmt.Errorf("truncated chunk header at offset %d", pos)
@@ -184,7 +175,7 @@ func (a *aviReader) chunk(pos, end int64) (aviChunk, error) {
 	return aviChunk{string(b[:4]), pos + 8, size, pos + 8 + size + (size & 1)}, nil
 }
 
-func (a *aviReader) prefix(c aviChunk, size int) ([]byte, error) {
+func (a *Source) prefix(c aviChunk, size int) ([]byte, error) {
 	if c.size < int64(size) {
 		return nil, fmt.Errorf("short %q chunk at offset %d: need %d bytes, got %d", c.id, c.offset-8, size, c.size)
 	}
@@ -195,7 +186,7 @@ func (a *aviReader) prefix(c aviChunk, size int) ([]byte, error) {
 	return b, nil
 }
 
-func (a *aviReader) walk(start, end int64, parent string, stream, depth int) error {
+func (a *Source) walk(start, end int64, parent string, stream, depth int) error {
 	if depth > 32 {
 		return fmt.Errorf("RIFF LIST nesting exceeds 32 levels at offset %d", start)
 	}
@@ -257,7 +248,7 @@ func (a *aviReader) walk(start, end int64, parent string, stream, depth int) err
 	return nil
 }
 
-func (a *aviReader) parseChunk(c aviChunk, parent string, stream int) error {
+func (a *Source) parseChunk(c aviChunk, parent string, stream int) error {
 	switch {
 	case c.id == "avih" && parent == "hdrl":
 		if a.main != nil {
@@ -346,16 +337,19 @@ func (a *aviReader) parseChunk(c aviChunk, parent string, stream int) error {
 			if err != nil {
 				return fmt.Errorf("DV packet at offset %d: %w", c.offset, err)
 			}
-			metadata, err := readDVMetadata(a.ctx, a.r, c.offset, profile, a.yearStart)
+			metadata, confirmed, err := readDVMetadata(a.ctx, a.r, c.offset, profile, a.yearStart)
 			if err != nil {
 				return fmt.Errorf("DV frame %d at offset %d: %w", s.packets, c.offset, err)
 			}
 			s.metadata.add(metadata, s.packets)
-			if a.scan != nil {
-				if s.detector == nil {
-					s.detector = &sceneDetector{options: *a.scan, profile: profile}
+			if s.packets != 0 && s.profile != profile {
+				return fmt.Errorf("DV profile changes at frame %d, offset %d", s.packets, c.offset)
+			}
+			s.profile, s.sourceProfile = profile, s.sourceProfile || confirmed
+			if a.visit != nil {
+				if err := a.visit(Frame{Stream: id, Number: s.packets, Offset: c.offset, Profile: profile, Metadata: metadata}); err != nil {
+					return fmt.Errorf("DV frame %d at offset %d: %w", s.packets, c.offset, err)
 				}
-				s.detector.add(s.packets, metadata)
 			}
 		} else if s.kind != "auds" || suffix != "wb" {
 			return fmt.Errorf("unsupported chunk %q for stream type %q", c.id, s.kind)
@@ -383,7 +377,7 @@ func streamChunkID(id string) (int, string, bool) {
 	return int(id[0]-'0')*10 + int(id[1]-'0'), id[2:], true
 }
 
-func (a *aviReader) validateStreams() error {
+func (a *Source) validateStreams() error {
 	if int64(u32(a.main[24:])) != int64(len(a.streams)) {
 		return fmt.Errorf("AVI stream count disagrees with stream lists")
 	}
@@ -430,7 +424,7 @@ func (a *aviReader) validateStreams() error {
 	return nil
 }
 
-func (a *aviReader) inspectIndexes() {
+func (a *Source) inspectIndexes() {
 	legacy, odml := false, false
 	for _, index := range a.indexes {
 		var err error
@@ -458,7 +452,7 @@ func (a *aviReader) inspectIndexes() {
 	}
 }
 
-func (a *aviReader) mediaReference(offset int64, size uint32, id string) error {
+func (a *Source) mediaReference(offset int64, size uint32, id string) error {
 	for _, span := range a.movi {
 		if offset < span.start || offset >= span.end {
 			continue
@@ -475,7 +469,7 @@ func (a *aviReader) mediaReference(offset int64, size uint32, id string) error {
 	return fmt.Errorf("index reference at %d lies outside movi", offset)
 }
 
-func (a *aviReader) checkLegacyIndex(c aviChunk) error {
+func (a *Source) checkLegacyIndex(c aviChunk) error {
 	if c.size == 0 || c.size%16 != 0 {
 		return fmt.Errorf("invalid or empty idx1 entry array")
 	}
@@ -527,7 +521,7 @@ func (a *aviReader) checkLegacyIndex(c aviChunk) error {
 	return failure
 }
 
-func (a *aviReader) checkLegacyIndexMarker(offset int64) error {
+func (a *Source) checkLegacyIndexMarker(offset int64) error {
 	// Blumau.avi contains a zero-sized 7Fxx entry pointing to a standard index.
 	// Accept it only when the target is a traversed and validated index chunk.
 	for _, index := range a.indexes {
@@ -546,7 +540,7 @@ func (a *aviReader) checkLegacyIndexMarker(offset int64) error {
 	return fmt.Errorf("7Fxx target at %d is not a traversed OpenDML index", offset)
 }
 
-func (a *aviReader) checkOpenDMLIndex(index aviIndex) error {
+func (a *Source) checkOpenDMLIndex(index aviIndex) error {
 	c := index.chunk
 	b, err := a.prefix(c, 24)
 	if err != nil {
@@ -569,7 +563,7 @@ func (a *aviReader) checkOpenDMLIndex(index aviIndex) error {
 		return fmt.Errorf("invalid or empty OpenDML entry array")
 	}
 	base := binary.LittleEndian.Uint64(b[12:20])
-	for n := int64(0); n < count; n++ {
+	for n := range count {
 		var entry [16]byte
 		if err := a.read(entry[:stride], c.offset+24+n*stride); err != nil {
 			return err
@@ -628,7 +622,7 @@ func (a *aviReader) checkOpenDMLIndex(index aviIndex) error {
 }
 
 // Called after the standard index's layout and references have been checked.
-func (a *aviReader) standardIndexDuration(c aviChunk, header []byte, stream int) (uint64, bool, error) {
+func (a *Source) standardIndexDuration(c aviChunk, header []byte, stream int) (uint64, bool, error) {
 	count := u32(header[4:])
 	s := a.streams[stream]
 	if s.kind != "auds" {
@@ -639,7 +633,7 @@ func (a *aviReader) standardIndexDuration(c aviChunk, header []byte, stream int)
 		return 0, false, nil
 	}
 	duration := uint64(0)
-	for n := uint32(0); n < count; n++ {
+	for n := range count {
 		var size [4]byte
 		if err := a.read(size[:], c.offset+24+int64(n)*8+4); err != nil {
 			return 0, false, err

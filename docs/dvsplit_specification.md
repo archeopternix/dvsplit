@@ -501,28 +501,39 @@ JSON timestamps without timezone information must not imply UTC. Missing fields 
 
 ```text
 dvsplit/
-├── go.mod
-├── main.go
-├── cli.go
-├── avi.go
-├── dv.go
-├── scenes.go
-├── split.go
-├── README.md
-├── LICENSE
-└── AGENTS.md
+|-- cmd/dvsplit/
+|   |-- main.go
+|   `-- cli.go
+|-- internal/
+|   |-- media/
+|   |   |-- api.go
+|   |   |-- avi.go
+|   |   |-- aviwrite.go
+|   |   `-- dv.go
+|   |-- scenes/
+|   |   `-- scenes.go
+|   `-- app/
+|       |-- app.go
+|       `-- split.go
+|-- go.mod
+|-- README.md
+`-- docs/dvsplit_specification.md
 ```
 
-| File | Responsibility |
+| Package | Responsibility |
 |---|---|
-| `main.go` | Entrypoint |
-| `cli.go` | CLI commands and output |
-| `avi.go` | RIFF/AVI/OpenDML reader and writer |
-| `dv.go` | DV frame and metadata parser |
-| `scenes.go` | Scene detection |
-| `split.go` | Lossless splitting and validation |
+| `cmd/dvsplit` | Entrypoint, CLI parsing, text/JSON output, and progress rendering |
+| `internal/media` | AVI/DV traversal, metadata, lossless writer, payload verification, and publication |
+| `internal/scenes` | Metadata discontinuities, exact frame intervals, and minimum-duration merging |
+| `internal/app` | Inspect/scan/split workflows, source ownership, naming, and export preflight |
 
-Split files further only where needed for maintainability. Avoid packages used solely to separate a few functions. Prefer concrete types and minimal public APIs.
+Dependencies flow from CLI to app/media, app to media/scenes, and scenes to media.
+AVI traversal emits typed frame metadata to app-owned detectors; media does not
+depend on scene detection or CLI formatting. Parser and writer state remains private.
+Use concrete types and minimal package APIs; avoid additional packages without need.
+
+Build the executable with `go build -o dvsplit.exe ./cmd/dvsplit`, or run it with
+`go run ./cmd/dvsplit <command> [options]`.
 
 ## 11. Development Standards
 
@@ -599,6 +610,20 @@ Implement scene export, `split`, naming, temporary files, verification, and prog
 Handle large files, missing indexes, incomplete metadata, timecode resets, duplicate timestamps, unsupported layouts, truncated chunks, corrupt offsets, interrupted writes, and Windows paths.
 
 Do not silently repair corrupt media. Return precise errors.
+
+Implemented hardening includes consistent PCM boundary rounding that preserves
+source totals with strictly less than one sample of duration error, profile
+discovery when the first frame lacks a VAUX source pack, and full DIF block ID
+checks while copying buffered export frames. No metadata or payload is repaired.
+
+Manual probes covered metadata gaps/resumption, duplicate and invalid packs,
+timecode resets/wraps and NTSC drop-frame transitions, optional corrupt/missing
+indexes, truncated/container-boundary failures, interrupted exports, destination
+races, and source aliases. Baseline sample CLI output and concatenated scene
+payloads remained unchanged after restructuring. A repeated-sample output over
+4 GiB passed readback, indexes, lengths, and hashes again. See README for the
+validation scope; real-world NTSC, Type-1, extensible PCM, multiple audio streams,
+and large camera-source interoperability remain unvalidated.
 
 ## 13. Manual Acceptance Scenarios
 

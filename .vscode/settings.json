@@ -1,0 +1,11 @@
+{
+    "gopls": {
+        "ui.diagnostic.staticcheck": true,
+        "ui.completion.usePlaceholders": true,
+        "formatting.gofumpt": true,
+        "analyses": {
+            "unusedparams": true,
+            "shadow": true
+        }
+    }
+}
