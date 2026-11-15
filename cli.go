@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -101,7 +102,12 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if command == "scan" {
 		scanConfig = &scan
 	}
-	a, err := readAVI(ctx, path, yearStart, scanConfig)
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open source: %w", err)
+	}
+	defer f.Close()
+	a, err := readAVI(ctx, f, yearStart, scanConfig, false)
 	if err != nil {
 		return err
 	}

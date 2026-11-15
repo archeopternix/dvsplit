@@ -20,6 +20,10 @@ type aviStream struct {
 	kind, handler        string
 	scale, rate, length  uint32
 	format               []byte
+	header               []byte
+	formatChunk          aviChunk
+	headerChunk          aviChunk
+	extra                []aviChunk
 	packets, bytes       int64
 	first                aviChunk
 	metadata             dvSummary
@@ -52,14 +56,15 @@ type aviReader struct {
 	warnings         []string
 	yearStart        int
 	scan             *scanOptions
+	retain           bool
+	packetRefs       []aviPacket
+	mainChunk        aviChunk
+	extra            []aviChunk
+	info             os.FileInfo
 }
 
-func readAVI(ctx context.Context, path string, yearStart int, scan *scanOptions) (*aviReader, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open source: %w", err)
-	}
-	defer f.Close()
+// readAVI leaves the source handle owned by the caller.
+func readAVI(ctx context.Context, f *os.File, yearStart int, scan *scanOptions, retain bool) (*aviReader, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat source: %w", err)
@@ -67,7 +72,7 @@ func readAVI(ctx context.Context, path string, yearStart int, scan *scanOptions)
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("source must be a regular AVI file")
 	}
-	a := &aviReader{ctx: ctx, r: f, size: info.Size(), video: -1, yearStart: yearStart, scan: scan}
+	a := &aviReader{ctx: ctx, r: f, size: info.Size(), video: -1, yearStart: yearStart, scan: scan, retain: retain, info: info}
 	for pos := int64(0); pos < a.size; {
 		c, err := a.chunk(pos, a.size)
 		if err != nil {
@@ -205,6 +210,9 @@ func (a *aviReader) walk(start, end int64, parent string, stream, depth int) err
 				return err
 			}
 			kind := string(b)
+			if a.retain && kind == "INFO" && parent == "riff" {
+				a.extra = append(a.extra, c)
+			}
 			if (parent == "movi" || parent == "rec ") && kind != "rec " {
 				return fmt.Errorf("unsupported media LIST %q at offset %d", kind, pos)
 			}
@@ -259,7 +267,7 @@ func (a *aviReader) parseChunk(c aviChunk, parent string, stream int) error {
 		if err != nil {
 			return err
 		}
-		a.main = b
+		a.main, a.mainChunk = b, c
 	case c.id == "strh" && parent == "strl":
 		s := &a.streams[stream]
 		if s.hasHeader {
@@ -272,6 +280,7 @@ func (a *aviReader) parseChunk(c aviChunk, parent string, stream int) error {
 		s.kind, s.handler = string(b[:4]), string(b[4:8])
 		s.scale, s.rate, s.length = u32(b[20:]), u32(b[24:]), u32(b[32:])
 		s.hasHeader = true
+		s.header, s.headerChunk = b, c
 	case c.id == "strf" && parent == "strl":
 		s := &a.streams[stream]
 		if !s.hasHeader || s.hasFormat {
@@ -288,8 +297,13 @@ func (a *aviReader) parseChunk(c aviChunk, parent string, stream int) error {
 			return err
 		}
 		s.format, s.hasFormat = b, true
+		s.formatChunk = c
 		if s.kind == "vids" && (u32(b) < 40 || int64(u32(b)) > c.size) {
 			return fmt.Errorf("invalid BITMAPINFOHEADER size in stream %02d", stream)
+		}
+	case (c.id == "strn" || c.id == "strd" || c.id == "vprp") && parent == "strl":
+		if a.retain {
+			a.streams[stream].extra = append(a.streams[stream].extra, c)
 		}
 	case c.id == "dmlh" && parent == "odml":
 		b, err := a.prefix(c, 4)
@@ -348,6 +362,13 @@ func (a *aviReader) parseChunk(c aviChunk, parent string, stream int) error {
 		}
 		if s.packets == 0 {
 			s.first = c
+		}
+		if a.retain {
+			position := s.bytes
+			if s.kind != "auds" {
+				position = s.packets
+			}
+			a.packetRefs = append(a.packetRefs, aviPacket{id, c.offset, c.size, position})
 		}
 		s.packets++
 		s.bytes += c.size
@@ -594,7 +615,40 @@ func (a *aviReader) checkOpenDMLIndex(index aviIndex) error {
 			if err := a.checkOpenDMLIndex(aviIndex{target, stream}); err != nil {
 				return fmt.Errorf("superindex target: %w", err)
 			}
+			duration, known, err := a.standardIndexDuration(target, h, stream)
+			if err != nil {
+				return err
+			}
+			if known && duration != uint64(u32(entry[12:])) {
+				return fmt.Errorf("superindex duration disagrees with standard index")
+			}
 		}
 	}
 	return nil
+}
+
+// Called after the standard index's layout and references have been checked.
+func (a *aviReader) standardIndexDuration(c aviChunk, header []byte, stream int) (uint64, bool, error) {
+	count := u32(header[4:])
+	s := a.streams[stream]
+	if s.kind != "auds" {
+		return uint64(count), true, nil
+	}
+	unit := u32(s.header[44:])
+	if unit == 0 {
+		return 0, false, nil
+	}
+	duration := uint64(0)
+	for n := uint32(0); n < count; n++ {
+		var size [4]byte
+		if err := a.read(size[:], c.offset+24+int64(n)*8+4); err != nil {
+			return 0, false, err
+		}
+		bytes := u32(size[:]) & 0x7fffffff
+		if bytes%unit != 0 {
+			return 0, false, fmt.Errorf("standard audio index entry is not sample aligned")
+		}
+		duration += uint64(bytes / unit)
+	}
+	return duration, true, nil
 }

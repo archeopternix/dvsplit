@@ -30,7 +30,8 @@ timing; subsequent source packs, where present, must agree. This is format and
 metadata inspection, not validation of every DIF block or compressed payload.
 
 Legacy `idx1`, OpenDML superindexes, and standard indexes are checked for supported
-entry layouts and matching chunk references. Invalid or unsupported optional indexes
+entry layouts and matching chunk references. Superindex durations are also checked
+for video and fixed-size audio streams. Invalid or unsupported optional indexes
 produce warnings. Frame counts always come from sequential media traversal, including
 when indexes are absent. Declared frame-count disagreements also produce warnings.
 Inspection time grows with the number of media chunks and index entries.
@@ -43,8 +44,9 @@ identify the failing entry (numbered from zero), ID, flags, offset, base, size, 
 Unsupported codecs, incomplete DV packets, ambiguous stream layouts, malformed
 container boundaries, and inconsistent profile information produce errors.
 Type-1 requires an `iavs` DVSD stream without separate audio; Type-2 requires one
-`vids` DVSD stream and separate `auds` streams. Audio synchronization and payload
-preservation checks belong to later export phases.
+`vids` DVSD stream and separate `auds` streams. Inspection alone does not establish
+audio synchronization or payload preservation; the internal writer performs the
+output checks described below.
 
 Phase 2 extracts recording date/time and SMPTE timecode without decoding video.
 Each field reports valid frames out of the total and its first valid value, with
@@ -125,12 +127,43 @@ Detection runs during sequential traversal and retains scene summaries rather th
 frame payloads or a per-frame metadata index. It does not decode or repair video.
 Metadata discontinuities indicate possible recording boundaries; continuous
 metadata can conceal real camera starts/stops, and clock adjustments can create
-boundaries unrelated to camera starts. `split` and AVI output are not implemented.
+boundaries unrelated to camera starts. The `split` command is not implemented.
+
+Phase 4 provides an internal AVI writer, without a new CLI command. It plans a
+frame interval, retains ordered packet references, and copies complete DV frames
+and separate audio sample spans through a bounded buffer. It preserves the source
+AVI type, stream order, full stream configuration, and recognized `INFO`, `strn`,
+`strd`, and `vprp` metadata. It rebuilds container headers and indexes; source
+padding, old indexes, and other optional container chunks are not copied. DV
+payloads and their embedded metadata/audio are never decoded, repaired, or edited.
+
+Small outputs use classic AVI with `idx1`; larger outputs use OpenDML with
+per-stream standard/superindexes and RIFF/AVIX segments capped at 1 GiB, including
+headers and indexes. Sizes, index capacity, and stream lengths are preflighted.
+Values that cannot be represented safely in AVI headers produce errors.
+
+Type-2 output supports PCM and extensible PCM with the PCM subtype. It requires
+consistent channels, bit depths, sample rate, channel mask, block alignment, byte
+rate, sample counts, and AVI timing, with zero stream starts and preroll. Other
+audio formats or ambiguous timing fail explicitly. Frame boundaries map to nearest
+sample positions using rational timing, with ties rounded upward. Adjacent intervals
+share exactly the same boundary, preventing omitted or duplicated samples; an
+interval's audio duration can differ from its video duration by at most one sample.
+Source audio totals must match the rounded whole-source endpoint.
+
+Output is written to a temporary file in the destination directory, finalized,
+flushed, reopened, and checked for stream configuration, lengths, packet order,
+chunk/index validity, and separate DV/audio SHA-256 matches. Index warnings fail
+output verification. Publication uses a hard link followed by temporary-file
+removal, so an existing destination cannot be overwritten in a race. Filesystems
+without hard-link support fail explicitly. Failure or cancellation removes the
+temporary output; source files and existing destinations are preserved. Packet
+references and output index state consume memory proportional to packet count.
 
 Development checks:
 
 ```powershell
-gofmt -w main.go cli.go avi.go dv.go scenes.go
+gofmt -w main.go cli.go avi.go aviwrite.go dv.go scenes.go
 go build ./...
 go vet ./...
 ```
@@ -149,10 +182,30 @@ Default auto and datecode scans identify 11 scenes, starting at frames 0, 134, 2
 one scene. Every scan covers all 2,466 frames, including the final three without
 metadata; their absence does not create a scene. These results establish metadata
 discontinuities, not ground truth for camera recording starts.
-NTSC, Type-1, and OpenDML files larger than 4 GB remain unvalidated. This sample
-does not validate NTSC drop-frame handling, every malformed-metadata case,
-metadata-gap resumption, midnight/timecode wraps, audio synchronization, or payload
-preservation for future exports.
+An uncommitted manual writer harness verified classic whole-file output and all
+11 scene intervals. Combined scene payload hashes and totals match all 2,466 DV
+frames and 4,734,720 PCM sample frames, including the metadata-free tail. Forced
+4 MiB segmentation exercised 91 OpenDML segments. A synthetic output repeating the
+sample 12 times produced 4,489,161,256 bytes across five segments, with 29,592 DV
+frames and 56,816,640 PCM sample frames; readback, indexes, lengths, and hashes passed.
+Synthetic Type-1, extensible PCM, extended stream headers, `INFO`, and odd-length
+stream-name metadata were also checked. Overwrite/alias attempts, unsafe audio
+timing, unsupported PCM subtypes, undersized segments, mid-copy cancellation,
+payload corruption, and incorrect index durations were rejected or detected.
+
+Independent headless mpv seek/decode checks succeeded for classic, segmented,
+synthetic Type-1, and extensible-PCM outputs, including a seek to 19:10 in the
+synthetic large file, beyond 4 GiB. mpv displayed a nominal 60,000 fps for synthetic
+Type-1 despite its verified 25/1 AVI timing and correct duration; real-world Type-1
+interoperability remains unvalidated. mpv was used only for manual verification;
+the application has no external runtime dependency. Temporary harness/media are
+removed after verification; no automated tests are added.
+
+Real-world NTSC, Type-1, extensible PCM, multiple separate audio streams, and large
+camera-source files remain unvalidated. NTSC sample-boundary arithmetic was checked
+without NTSC media. This sample does not validate NTSC drop-frame scene detection,
+every malformed-metadata case, metadata-gap resumption, midnight/timecode wraps, or
+long-running playback synchronization across all supported sources.
 
 Format references: [Microsoft AVI RIFF reference](https://learn.microsoft.com/en-us/windows/win32/directshow/avi-riff-file-reference)
 and [DV data in AVI](https://learn.microsoft.com/en-us/windows/win32/directshow/dv-data-in-the-avi-file-format).
