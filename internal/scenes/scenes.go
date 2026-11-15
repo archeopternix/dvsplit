@@ -1,4 +1,23 @@
 // Package scenes detects and merges exact frame intervals from DV metadata.
+//
+// Datecode detection compares whole recording seconds against rational elapsed
+// frame time from a fixed anchor. Drift must strictly exceed the threshold plus
+// a one-second precision allowance. Calendar arithmetic assigns no timezone.
+// Timecode detection compares consecutive available labels across source frames,
+// respecting PAL/NTSC timing, NTSC drop-frame rules, and normal 24-hour wraps.
+// Unexpected jumps, resets, or drop/non-drop changes create boundaries.
+//
+// Missing metadata alone never creates a boundary. Comparisons span gaps and
+// place discontinuities at the first resumed frame. Every boundary resets both
+// anchors; auto mode combines simultaneous candidates into one boundary. Scene
+// metadata comes from its exact first frame, without extrapolation. Detection
+// retains summaries rather than payloads or a per-frame metadata index.
+//
+// Short-scene merging works left to right. A short first scene absorbs following
+// scenes until it reaches the minimum or is the only scene; subsequent short
+// scenes merge into their predecessor. Comparisons use exact rational duration.
+// All frames remain covered exactly once, and merged scenes retain their earliest
+// frame's metadata and reason. A scene equal to the minimum remains separate.
 package scenes
 
 import (

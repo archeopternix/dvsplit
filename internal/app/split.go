@@ -16,9 +16,9 @@ import (
 // SplitOptions controls lossless exports and destination handling.
 type SplitOptions struct {
 	ScanOptions
-	Output            string
-	MinDuration       time.Duration
-	DryRun, Overwrite bool
+	Output      string
+	MinDuration time.Duration
+	Overwrite   bool
 }
 
 // SplitScene reports the publication state of one interval.
@@ -31,14 +31,14 @@ type SplitScene struct {
 
 // SplitResult includes every planned output, including those not started after a failure.
 type SplitResult struct {
-	Source   string       `json:"source"`
-	Output   string       `json:"output"`
-	DryRun   bool         `json:"dry_run"`
-	Format   media.Format `json:"format"`
-	Scenes   []SplitScene `json:"scenes"`
-	Warnings []string     `json:"warnings"`
-	Error    *string      `json:"error"`
-	Detected int          `json:"-"`
+	Source     string         `json:"source"`
+	Output     string         `json:"output"`
+	Format     media.Format   `json:"format"`
+	Scenes     []SplitScene   `json:"scenes"`
+	Warnings   []string       `json:"warnings"`
+	Error      *string        `json:"error"`
+	Detected   int            `json:"-"`
+	Inspection *media.Summary `json:"inspection,omitempty"`
 }
 
 // Progress is emitted after planning and before and after each export.
@@ -95,8 +95,15 @@ func checkOutputDirectory(directory string) error {
 
 // Split preflights every destination before exporting; export failures return a partial result.
 func Split(ctx context.Context, source string, options SplitOptions, progress func(Progress) error) (*SplitResult, error) {
-	if options.Output == "" || options.MinDuration < 0 {
+	return split(ctx, source, options, progress, false)
+}
+
+func split(ctx context.Context, source string, options SplitOptions, progress func(Progress) error, preview bool) (*SplitResult, error) {
+	if options.MinDuration < 0 {
 		return nil, fmt.Errorf("invalid split options")
+	}
+	if options.Output == "" {
+		options.Output = filepath.Dir(source)
 	}
 	a, summary, detected, err := openScan(ctx, source, options.ScanOptions, true)
 	if err != nil {
@@ -111,8 +118,11 @@ func Split(ctx context.Context, source string, options SplitOptions, progress fu
 		return nil, err
 	}
 	intervals := scenes.MergeShort(detected, options.MinDuration, summary.Profile)
-	result := SplitResult{Source: source, Output: directory, DryRun: options.DryRun,
+	result := SplitResult{Source: source, Output: directory,
 		Format: summary.Format, Scenes: make([]SplitScene, len(intervals)), Warnings: summary.Warnings, Detected: len(detected)}
+	if preview {
+		result.Inspection = &summary
+	}
 	plans := make([]*media.OutputPlan, len(intervals))
 	for i, s := range intervals {
 		if err := ctx.Err(); err != nil {
@@ -128,7 +138,7 @@ func Split(ctx context.Context, source string, options SplitOptions, progress fu
 		}
 		plans[i] = plan
 		status := "not_started"
-		if options.DryRun {
+		if preview {
 			status = "planned"
 		}
 		result.Scenes[i] = SplitScene{Scene: s, OutputFile: target, Status: status}
@@ -143,7 +153,7 @@ func Split(ctx context.Context, source string, options SplitOptions, progress fu
 		return nil, err
 	}
 	var exportErr error
-	if !options.DryRun {
+	if !preview {
 		exportErr = ctx.Err()
 		if exportErr == nil {
 			if err := os.MkdirAll(directory, 0755); err != nil {

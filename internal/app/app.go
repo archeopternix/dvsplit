@@ -1,4 +1,7 @@
 // Package app coordinates inspection, scene detection, and lossless exports.
+// Scan and Split share destination preflight and exact frame-interval planning.
+// Sources remain read-only; exports run sequentially, retaining completed files
+// on failure while the media package removes incomplete temporary outputs.
 package app
 
 import (
@@ -10,40 +13,15 @@ import (
 	"dvsplit/internal/scenes"
 )
 
-// ScanOptions controls recording metadata interpretation and scene detection.
+// ScanOptions controls scene detection.
 type ScanOptions struct {
-	YearStart int
 	Mode      string
 	Threshold time.Duration
 }
 
-// ScanResult contains scene intervals and an independent inspection snapshot.
-type ScanResult struct {
-	Source     string         `json:"source"`
-	Format     media.Format   `json:"format"`
-	Scenes     []scenes.Scene `json:"scenes"`
-	Warnings   []string       `json:"warnings"`
-	Inspection media.Summary  `json:"-"`
-}
-
-// Inspect validates and describes a source, closing it before returning.
-func Inspect(ctx context.Context, path string, yearStart int) (media.Summary, error) {
-	a, err := media.Open(ctx, path, media.ReadOptions{YearStart: yearStart})
-	if err != nil {
-		return media.Summary{}, err
-	}
-	defer a.Close()
-	return a.Summary(), nil
-}
-
-// Scan detects scenes and closes the source before returning.
-func Scan(ctx context.Context, path string, options ScanOptions) (ScanResult, error) {
-	a, summary, detected, err := openScan(ctx, path, options, false)
-	if err != nil {
-		return ScanResult{}, err
-	}
-	defer a.Close()
-	return ScanResult{path, summary.Format, detected, summary.Warnings, summary}, nil
+// Scan inspects the source and preflights outputs without creating files or directories.
+func Scan(ctx context.Context, path string, options SplitOptions) (*SplitResult, error) {
+	return split(ctx, path, options, nil, true)
 }
 
 func openScan(ctx context.Context, path string, options ScanOptions, retain bool) (*media.Source, media.Summary, []scenes.Scene, error) {
@@ -55,7 +33,7 @@ func openScan(ctx context.Context, path string, options ScanOptions, retain bool
 		return nil, media.Summary{}, nil, fmt.Errorf("invalid scene detection options")
 	}
 	detectors := make(map[int]*scenes.Detector)
-	a, err := media.Open(ctx, path, media.ReadOptions{YearStart: options.YearStart, RetainPackets: retain,
+	a, err := media.Open(ctx, path, media.ReadOptions{RetainPackets: retain,
 		VisitFrame: func(frame media.Frame) error {
 			d := detectors[frame.Stream]
 			if d == nil {

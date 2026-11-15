@@ -22,7 +22,7 @@ The application is intended for archiving digitized MiniDV and DV tapes.
 - Preserve DV video and audio bit-for-bit.
 - Generate valid, independently playable AVI files.
 - Support large source files, including OpenDML AVI files exceeding 4 GB.
-- Provide scan-only, split, and inspection commands.
+- Provide scan with inspection/export preview, and split commands.
 - Use pure Go, without CGO or external executables.
 - Operate entirely offline.
 
@@ -38,116 +38,68 @@ The application is intended for archiving digitized MiniDV and DV tapes.
 
 ## 2. CLI Interface
 
-The executable is named `dvsplit`.
+The executable is named `dvsplit`, with two commands: `scan` and `split`.
 
 ### 2.1 Scan
 
-Analyze an AVI file and display its media properties and detected scenes:
-
 ```powershell
 dvsplit scan "D:\DV\Tape001.avi"
+dvsplit scan "D:\DV\Tape001.avi" --output "D:\DV\Tape001" --verbose
 ```
 
-Example output (illustrative):
-
-```text
-File: Tape001.avi
-Container: OpenDML AVI
-DV Type: Type-2
-Codec: DVSD
-System: PAL
-Resolution: 720x576
-Frame Rate: 25/1
-Frames: 92,500
-Duration: 01:01:40
-Recording Date Available: Yes
-Timecode Available: Yes
-
-Scenes: 24
-
-#    Recording Start       Duration    Frames
-001  1998-07-12 10:23:15   00:01:42    2550
-002  1998-07-12 10:25:42   00:03:18    4950
-003  1998-07-12 10:32:07   00:00:54    1350
-...
-```
-
-Optional flags:
-
-```text
---mode auto|datecode|timecode
---threshold 2s
---json
---verbose
-```
-
-`--json` writes structured JSON to stdout.
+Inspect format, streams, indexes, and recording metadata; detect and merge scenes;
+then preview output filenames and exact frame intervals. Default text output
+summarizes format and metadata availability; verbose output adds full inspection
+diagnostics, timecodes, and boundary reasons. JSON includes inspection details.
+Scan uses the same merging, naming, and preflight checks as split, without creating
+files or directories. It does not verify write permissions or hash outputs.
+Existing destination conflicts fail unless `--overwrite` permits replacement.
 
 ### 2.2 Split
 
 ```powershell
+dvsplit split "D:\DV\Tape001.avi"
 dvsplit split "D:\DV\Tape001.avi" --output "D:\DV\Tape001"
 ```
 
-Expected output structure:
+Export the planned intervals without re-encoding. Output defaults to the source
+file's directory. Create a specified destination only after preflight succeeds.
+Verification is mandatory, including separate DV/audio SHA-256 payload checks.
+
+### 2.3 Shared options and output
 
 ```text
-Tape001/
-    1998-07-12_102315_001.avi
-    1998-07-12_102542_002.avi
-    1998-07-12_103207_003.avi
-    ...
+--output <directory>         Default: source directory
+--mode auto|datecode|timecode Default: auto
+--threshold <duration>       Default: 2s, plus 1s datecode precision allowance
+--min-duration <duration>    Default: 1s; 0s retains all detected scenes
+--overwrite                  Permit replacement of regular destination files
+--json                       Structured result on stdout
+--verbose                    Detailed diagnostics and frame boundaries
 ```
 
-Optional flags:
+Durations must be nonnegative. Options may precede or follow the source filename;
+`--` ends option parsing. Two-digit recording years use the 1970-2069 window.
 
-```text
---mode auto|datecode|timecode
---threshold 2s
---min-duration 0s
---dry-run
---overwrite
---json
---verbose
-```
+Short-scene merging preserves every frame. Working left to right, a short first
+scene absorbs following scenes until it reaches the minimum or is the only scene.
+Later short scenes merge into their predecessor. A scene equal to the minimum is
+retained. Merged scenes keep their earliest frame's metadata/reason and are reindexed.
 
-Default behavior:
+Both commands support all detection modes. `auto` combines recording date/time and
+SMPTE continuity; `datecode` uses complete recording timestamps; `timecode` uses
+SMPTE continuity and ignores the datecode threshold.
 
-- `auto` scene detection.
-- Two-second datecode discontinuity threshold.
-- No minimum duration filtering.
-- Never overwrite an existing file without `--overwrite`.
-- Preserve all frames, including very short scenes.
-- Preserve the source DV AVI type when possible.
-- Do not modify the source file.
-- Do not change original DV metadata.
+JSON includes source/output paths, format, scene records, warnings, and a nullable
+error. Scan also includes inspection details; scenes have status `planned` and
+verification false. Split statuses are `written`, `failed`, or `not_started`.
+Export failures return partial results and a nonzero exit; argument, source-reading,
+and preflight failures report stderr errors without a result. Progress uses stderr.
+Scene indexes start at one, frame indexes at zero, and end frames are exclusive.
 
-`--min-duration` must not discard video. When enabled, short segments are merged with adjacent segments using a documented deterministic rule.
-
-### 2.3 Inspect
-
-```powershell
-dvsplit inspect "D:\DV\Tape001.avi"
-```
-
-Display technical information:
-
-```text
-Container: OpenDML AVI
-Video Stream: 00
-FourCC: dvsd
-AVI Type: Type-2
-Audio Stream: 01
-Video Frames: 92500
-DV Frame Size: 144000
-Timebase: 1/25
-Recording Date: Available
-Recording Time: Available
-SMPTE Timecode: Available
-AVI Index: OpenDML
-```
-
-Inspect must report unsupported or ambiguous stream layouts rather than silently assuming they are valid.
+The source and embedded metadata remain untouched. Existing outputs require
+explicit overwrite; source aliases, symlinks, and directories are rejected.
+Completed scenes survive later failures and incomplete temporary files are removed.
 
 ## 3. Supported DV Formats
 
@@ -427,7 +379,7 @@ For every exported scene verify:
 
 The compressed DV frame payload must be bit-for-bit identical to the corresponding source frames.
 
-For optional `--verify`, compare source and destination DV payloads using standard-library SHA-256. For Type-2, independently verify separate audio payload preservation and synchronization. Container headers and indexes are expected to differ.
+For every export, compare source and destination DV payloads using standard-library SHA-256. For Type-2, independently verify separate audio payload preservation and synchronization. Container headers and indexes are expected to differ.
 
 ## 8. File Naming
 
@@ -571,45 +523,7 @@ go vet ./...
 
 Perform manual verification with representative source media when available. Never claim untested functionality is validated.
 
-## 12. Implementation Phases
-
-Implement sequentially. Each phase must leave the application compiling.
-
-### Phase 1 — AVI inspection
-
-Implement CLI initialization, RIFF parser, AVI headers, stream detection, PAL/NTSC identification, Type-1/Type-2 recognition, OpenDML traversal, and `inspect`.
-
-**Acceptance:** Accurate format details for representative supported files.
-
-### Phase 2 — DV metadata
-
-Implement DIF parsing, timecode, date, and time extraction, with robust missing/invalid metadata handling.
-
-**Acceptance:** Extract reliable metadata without video decoding.
-
-### Phase 3 — Scene detection
-
-Implement frame iteration, datecode/timecode discontinuity logic, combination, complete scene list, `scan`, and JSON output.
-
-**Acceptance:** Deterministic scene boundaries with no overlap or omissions.
-
-### Phase 4 — AVI writer
-
-Implement standard AVI and OpenDML writers, Type-1/Type-2 output, headers/indexes, and alignment.
-
-**Acceptance:** Independently readable files that preserve media payloads.
-
-### Phase 5 — Lossless splitting
-
-Implement scene export, `split`, naming, temporary files, verification, and progress reporting.
-
-**Acceptance:** Whole-file split with no lost frames and synchronized audio.
-
-### Phase 6 — Hardening
-
-Handle large files, missing indexes, incomplete metadata, timecode resets, duplicate timestamps, unsupported layouts, truncated chunks, corrupt offsets, interrupted writes, and Windows paths.
-
-Do not silently repair corrupt media. Return precise errors.
+## 12. Validation scope
 
 Implemented hardening includes consistent PCM boundary rounding that preserves
 source totals with strictly less than one sample of duration error, profile
@@ -661,7 +575,7 @@ These are acceptance requirements, **not** an instruction to implement automated
 9. Original DV payloads remain unchanged.
 10. Separate Type-2 audio is synchronized correctly.
 11. Every source frame occurs in exactly one output scene.
-12. `inspect`, `scan`, and `split` work.
+12. `scan` (including inspection and export preview) and `split` work.
 13. JSON scan output is available.
 14. README documents setup, usage, limitations, and supported formats.
 15. Code is formatted, builds, and passes static analysis.
@@ -691,7 +605,7 @@ Implement `dvsplit` according to this specification.
 - No new automated tests without explicit instruction.
 - No unnecessary abstractions.
 
-Implement phases in order and keep the project building. Return explicit unsupported-feature errors rather than creating invalid files. Do not claim OpenDML output or Type-2 audio synchronization is complete before validating with suitable real-world samples. Preserve original DV video and audio without re-encoding.
+Keep the project building as changes are made. Return explicit unsupported-feature errors rather than creating invalid files. Do not claim OpenDML output or Type-2 audio synchronization is complete before validating with suitable real-world samples. Preserve original DV video and audio without re-encoding.
 
 ---
 

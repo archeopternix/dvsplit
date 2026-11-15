@@ -13,8 +13,7 @@
                 "${workspaceFolder}/test/Blumau.avi",
                 "--output",
                 "${workspaceFolder}/test/Blumau",
-                "--verbose",
-                "--verify"
+                "--verbose"
             ]
         }
     ]
