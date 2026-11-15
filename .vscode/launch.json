@@ -8,7 +8,7 @@
             "mode": "auto",
             "program": "${workspaceFolder}",
             "cwd": "${workspaceFolder}",
-            "args": ["inspect", "test/Blumau.avi"]
+            "args": ["scan", "test/Blumau.avi","--verbose"],
         }
     ]
 }

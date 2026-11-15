@@ -2,68 +2,116 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
+	"text/tabwriter"
+	"time"
 )
 
 func run(ctx context.Context, args []string, out io.Writer) error {
 	const inspectUsage = "Usage: dvsplit inspect [--year-start <year>] <file.avi>\n\nInspect DV25 AVI and per-frame recording metadata.\n--year-start defaults to 1970 (years 1970-2069); allowed range: 1-9900."
-	const usage = inspectUsage + "\nOnly inspect is implemented; scan and split are planned for later phases."
+	const scanUsage = "Usage: dvsplit scan [options] <file.avi>\n\n--mode auto|datecode|timecode (default auto)\n--threshold <duration>       Datecode tolerance after 1s precision allowance (default 2s)\n--year-start <year>          Recording-year window start (default 1970; range 1-9900)\n--json                       Structured JSON output\n--verbose                    Full inspection and frame boundaries in text output\nOptions may precede or follow the filename. Use -- to end options."
+	const usage = "Usage: dvsplit inspect [--year-start <year>] <file.avi>\n       dvsplit scan [options] <file.avi>\n\nUse dvsplit inspect --help or dvsplit scan --help for options.\nLossless splitting is planned for a later phase."
 	if len(args) == 0 || (len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h")) {
 		_, err := fmt.Fprintln(out, usage)
 		return err
 	}
-	if args[0] != "inspect" {
+	command := args[0]
+	if command != "inspect" && command != "scan" {
 		return fmt.Errorf("unknown or unavailable command %q; use dvsplit --help", args[0])
 	}
 	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
-		_, err := fmt.Fprintln(out, inspectUsage)
+		help := inspectUsage
+		if command == "scan" {
+			help = scanUsage
+		}
+		_, err := fmt.Fprintln(out, help)
 		return err
 	}
-	yearStart, path, options, yearSeen := 1970, "", true, false
+	yearStart, path, options := 1970, "", true
+	scan := scanOptions{mode: "auto", threshold: 2 * time.Second}
+	jsonOutput, verbose := false, false
+	seen := make(map[string]bool)
 	for i := 1; i < len(args); i++ {
 		arg := args[i]
 		if options && arg == "--" {
 			options = false
 			continue
 		}
-		if options && (arg == "--year-start" || strings.HasPrefix(arg, "--year-start=")) {
-			if yearSeen {
-				return fmt.Errorf("--year-start specified more than once")
+		if options && strings.HasPrefix(arg, "--") {
+			name, value, hasValue := strings.Cut(arg, "=")
+			if name != "--year-start" && (command != "scan" || (name != "--mode" && name != "--threshold" && name != "--json" && name != "--verbose")) {
+				return fmt.Errorf("unknown %s option %q", command, arg)
 			}
-			yearSeen = true
-			value := strings.TrimPrefix(arg, "--year-start=")
-			if arg == "--year-start" {
+			if seen[name] {
+				return fmt.Errorf("%s specified more than once", name)
+			}
+			seen[name] = true
+			if name == "--json" || name == "--verbose" {
+				if hasValue {
+					return fmt.Errorf("%s does not accept a value", name)
+				}
+				if name == "--json" {
+					jsonOutput = true
+				} else {
+					verbose = true
+				}
+				continue
+			}
+			if !hasValue {
 				i++
 				if i == len(args) {
-					return fmt.Errorf("--year-start requires a year")
+					return fmt.Errorf("%s requires a value", name)
 				}
 				value = args[i]
 			}
-			var err error
-			yearStart, err = strconv.Atoi(value)
-			if err != nil || yearStart < 1 || yearStart > 9900 {
-				return fmt.Errorf("invalid --year-start %q: expected an integer from 1 to 9900", value)
+			switch name {
+			case "--year-start":
+				var err error
+				yearStart, err = strconv.Atoi(value)
+				if err != nil || yearStart < 1 || yearStart > 9900 {
+					return fmt.Errorf("invalid --year-start %q: expected an integer from 1 to 9900", value)
+				}
+			case "--mode":
+				if value != "auto" && value != "datecode" && value != "timecode" {
+					return fmt.Errorf("invalid --mode %q: expected auto, datecode, or timecode", value)
+				}
+				scan.mode = value
+			case "--threshold":
+				var err error
+				scan.threshold, err = time.ParseDuration(value)
+				if err != nil || scan.threshold < 0 {
+					return fmt.Errorf("invalid --threshold %q: expected a nonnegative duration", value)
+				}
 			}
 			continue
 		}
-		if options && strings.HasPrefix(arg, "--") {
-			return fmt.Errorf("unknown inspect option %q", arg)
-		}
 		if arg == "" || path != "" {
-			return fmt.Errorf("expected one source file: dvsplit inspect [--year-start <year>] <file.avi>")
+			return fmt.Errorf("expected one source file: dvsplit %s [options] <file.avi>", command)
 		}
 		path = arg
 	}
 	if path == "" {
-		return fmt.Errorf("expected one source file: dvsplit inspect [--year-start <year>] <file.avi>")
+		return fmt.Errorf("expected one source file: dvsplit %s [options] <file.avi>", command)
 	}
-	a, err := inspectAVI(ctx, path, yearStart)
+	var scanConfig *scanOptions
+	if command == "scan" {
+		scanConfig = &scan
+	}
+	a, err := readAVI(ctx, path, yearStart, scanConfig)
 	if err != nil {
 		return err
 	}
+	if command == "scan" {
+		return writeScan(ctx, out, a, path, yearStart, jsonOutput, verbose)
+	}
+	return writeInspection(out, a, path, yearStart)
+}
+
+func writeInspection(out io.Writer, a *aviReader, path string, yearStart int) error {
 	v := a.streams[a.video]
 	container := "AVI"
 	if a.openDML {
@@ -77,7 +125,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		audio = strings.Join(ids, ", ")
 	}
-	_, err = fmt.Fprintf(out, "File: %s\nContainer: %s\nVideo Stream: %02d\nFourCC: %s\nAVI Type: Type-%d\nAudio Streams: %s\nSystem: %s\nResolution: %dx%d\nFrame Rate: %d/%d\nTimebase: %d/%d\nVideo Frames: %d\nDV Frame Size: %d\nAVI Index: %s\nRecording Year Window: %d-%d\n",
+	_, err := fmt.Fprintf(out, "File: %s\nContainer: %s\nVideo Stream: %02d\nFourCC: %s\nAVI Type: Type-%d\nAudio Streams: %s\nSystem: %s\nResolution: %dx%d\nFrame Rate: %d/%d\nTimebase: %d/%d\nVideo Frames: %d\nDV Frame Size: %d\nAVI Index: %s\nRecording Year Window: %d-%d\n",
 		path, container, a.video, strings.ToLower(v.handler), a.dvType, audio,
 		a.profile.system, a.profile.width, a.profile.height, a.profile.rate, a.profile.scale,
 		a.profile.scale, a.profile.rate, v.packets, a.profile.frameSize, a.indexDescription, yearStart, yearStart+99)
@@ -113,4 +161,106 @@ func (c dvCount) text() string {
 		return "0"
 	}
 	return fmt.Sprintf("%d (first frame %d)", c.count, c.first)
+}
+
+type scanFormat struct {
+	Container string `json:"container"`
+	Codec     string `json:"codec"`
+	DVType    int    `json:"dv_type"`
+	System    string `json:"system"`
+	Width     uint32 `json:"width"`
+	Height    uint32 `json:"height"`
+	FPSNum    uint32 `json:"fps_num"`
+	FPSDen    uint32 `json:"fps_den"`
+	Frames    int64  `json:"frames"`
+}
+
+func writeScan(ctx context.Context, out io.Writer, a *aviReader, path string, yearStart int, jsonOutput, verbose bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	v, p := a.streams[a.video], a.profile
+	container := "AVI"
+	if a.openDML {
+		container = "OpenDML AVI"
+	}
+	if jsonOutput {
+		result := struct {
+			Source   string     `json:"source"`
+			Format   scanFormat `json:"format"`
+			Scenes   []scene    `json:"scenes"`
+			Warnings []string   `json:"warnings"`
+		}{
+			Source: path,
+			Format: scanFormat{container, strings.ToLower(v.handler), a.dvType, p.system, p.width, p.height, p.rate, p.scale, v.packets},
+			Scenes: v.detector.scenes, Warnings: append([]string{}, a.warnings...),
+		}
+		encoder := json.NewEncoder(out)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(result)
+	}
+	if verbose {
+		if err := writeInspection(out, a, path, yearStart); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(out, "File: %s\nContainer: %s\nDV Type: Type-%d\nCodec: %s\nSystem: %s\nResolution: %dx%d\nFrame Rate: %d/%d\nFrames: %d\nRecording Date: %d/%d valid frames\nRecording Time: %d/%d valid frames\nSMPTE Timecode: %d/%d valid frames\n",
+			path, container, a.dvType, strings.ToLower(v.handler), p.system, p.width, p.height, p.rate, p.scale, v.packets,
+			v.metadata[dvRecordingDate].valid, v.packets, v.metadata[dvRecordingTime].valid, v.packets, v.metadata[dvTimecode].valid, v.packets); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintf(out, "Duration: %s\nMode: %s\nDatecode Threshold: %s (+1s precision allowance)\n\nScenes: %d\n\n",
+		frameDuration(v.packets, p), a.scan.mode, a.scan.threshold, len(v.detector.scenes)); err != nil {
+		return err
+	}
+	table := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	header := "#\tRecording Start\tDuration\tFrames"
+	if verbose {
+		header += "\tStart Frame\tEnd Frame (exclusive)\tStart Timecode\tReason"
+	}
+	if _, err := fmt.Fprintln(table, header); err != nil {
+		return err
+	}
+	for _, s := range v.detector.scenes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		recorded, tc := "-", "-"
+		if s.Recorded != nil {
+			recorded = strings.Replace(*s.Recorded, "T", " ", 1)
+		}
+		if s.StartTimecode != nil {
+			tc = *s.StartTimecode
+		}
+		row := fmt.Sprintf("%03d\t%s\t%s\t%d", s.Index, recorded, frameDuration(s.EndFrame-s.StartFrame, p), s.EndFrame-s.StartFrame)
+		if verbose {
+			row += fmt.Sprintf("\t%d\t%d\t%s\t%s", s.StartFrame, s.EndFrame, tc, s.Reason)
+		}
+		if _, err := fmt.Fprintln(table, row); err != nil {
+			return err
+		}
+	}
+	if err := table.Flush(); err != nil {
+		return err
+	}
+	if !verbose {
+		for _, warning := range a.warnings {
+			if _, err := fmt.Fprintln(out, "Warning:", warning); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func frameDuration(frames int64, p dvProfile) string {
+	ticks, rate := frames*int64(p.scale), int64(p.rate)
+	seconds := ticks / rate
+	milliseconds := ((ticks%rate)*1000 + rate/2) / rate
+	if milliseconds == 1000 {
+		seconds++
+		milliseconds = 0
+	}
+	return fmt.Sprintf("%02d:%02d:%02d.%03d", seconds/3600, seconds/60%60, seconds%60, milliseconds)
 }

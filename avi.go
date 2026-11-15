@@ -23,6 +23,7 @@ type aviStream struct {
 	packets, bytes       int64
 	first                aviChunk
 	metadata             dvSummary
+	detector             *sceneDetector
 	hasHeader, hasFormat bool
 }
 
@@ -50,9 +51,10 @@ type aviReader struct {
 	indexDescription string
 	warnings         []string
 	yearStart        int
+	scan             *scanOptions
 }
 
-func inspectAVI(ctx context.Context, path string, yearStart int) (*aviReader, error) {
+func readAVI(ctx context.Context, path string, yearStart int, scan *scanOptions) (*aviReader, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open source: %w", err)
@@ -65,7 +67,7 @@ func inspectAVI(ctx context.Context, path string, yearStart int) (*aviReader, er
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("source must be a regular AVI file")
 	}
-	a := &aviReader{ctx: ctx, r: f, size: info.Size(), video: -1, yearStart: yearStart}
+	a := &aviReader{ctx: ctx, r: f, size: info.Size(), video: -1, yearStart: yearStart, scan: scan}
 	for pos := int64(0); pos < a.size; {
 		c, err := a.chunk(pos, a.size)
 		if err != nil {
@@ -130,6 +132,17 @@ func inspectAVI(ctx context.Context, path string, yearStart int) (*aviReader, er
 		a.warnings = append(a.warnings, fmt.Sprintf("container declares %d frames; traversed %d", declared, v.packets))
 	}
 	a.inspectIndexes()
+	if a.scan != nil {
+		if err := v.detector.finish(v.packets); err != nil {
+			return nil, err
+		}
+		if a.scan.mode != "timecode" && v.detector.recordedFrames == 0 {
+			a.warnings = append(a.warnings, "no complete recording date/time; datecode detection unavailable")
+		}
+		if a.scan.mode != "datecode" && v.detector.timecodeFrames == 0 {
+			a.warnings = append(a.warnings, "no valid SMPTE timecode; timecode detection unavailable")
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -324,6 +337,12 @@ func (a *aviReader) parseChunk(c aviChunk, parent string, stream int) error {
 				return fmt.Errorf("DV frame %d at offset %d: %w", s.packets, c.offset, err)
 			}
 			s.metadata.add(metadata, s.packets)
+			if a.scan != nil {
+				if s.detector == nil {
+					s.detector = &sceneDetector{options: *a.scan, profile: profile}
+				}
+				s.detector.add(s.packets, metadata)
+			}
 		} else if s.kind != "auds" || suffix != "wb" {
 			return fmt.Errorf("unsupported chunk %q for stream type %q", c.id, s.kind)
 		}
