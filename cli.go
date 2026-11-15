@@ -12,28 +12,32 @@ import (
 	"time"
 )
 
-func run(ctx context.Context, args []string, out io.Writer) error {
+func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	const inspectUsage = "Usage: dvsplit inspect [--year-start <year>] <file.avi>\n\nInspect DV25 AVI and per-frame recording metadata.\n--year-start defaults to 1970 (years 1970-2069); allowed range: 1-9900."
 	const scanUsage = "Usage: dvsplit scan [options] <file.avi>\n\n--mode auto|datecode|timecode (default auto)\n--threshold <duration>       Datecode tolerance after 1s precision allowance (default 2s)\n--year-start <year>          Recording-year window start (default 1970; range 1-9900)\n--json                       Structured JSON output\n--verbose                    Full inspection and frame boundaries in text output\nOptions may precede or follow the filename. Use -- to end options."
-	const usage = "Usage: dvsplit inspect [--year-start <year>] <file.avi>\n       dvsplit scan [options] <file.avi>\n\nUse dvsplit inspect --help or dvsplit scan --help for options.\nLossless splitting is planned for a later phase."
+	const splitUsage = "Usage: dvsplit split <file.avi> --output <directory> [options]\n\n--output <directory>         Required destination directory\n--mode auto|datecode|timecode (default auto)\n--threshold <duration>       Datecode tolerance after 1s precision allowance (default 2s)\n--year-start <year>          Recording-year window start (default 1970; range 1-9900)\n--min-duration <duration>    Merge short scenes without discarding frames (default 0s)\n--dry-run                    Plan outputs without creating files or directories\n--overwrite                  Replace regular destination files after verification\n--verify                     Explicitly request SHA-256 checks (always enabled)\n--json                       Structured result on stdout, progress on stderr\n--verbose                    Detailed frame bounds and progress\nOptions may precede or follow the filename. Use -- to end options."
+	const usage = "Usage: dvsplit inspect [--year-start <year>] <file.avi>\n       dvsplit scan [options] <file.avi>\n       dvsplit split <file.avi> --output <directory> [options]\n\nUse dvsplit <command> --help for options."
 	if len(args) == 0 || (len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h")) {
 		_, err := fmt.Fprintln(out, usage)
 		return err
 	}
 	command := args[0]
-	if command != "inspect" && command != "scan" {
+	if command != "inspect" && command != "scan" && command != "split" {
 		return fmt.Errorf("unknown or unavailable command %q; use dvsplit --help", args[0])
 	}
 	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
 		help := inspectUsage
 		if command == "scan" {
 			help = scanUsage
+		} else if command == "split" {
+			help = splitUsage
 		}
 		_, err := fmt.Fprintln(out, help)
 		return err
 	}
 	yearStart, path, options := 1970, "", true
 	scan := scanOptions{mode: "auto", threshold: 2 * time.Second}
+	split := splitOptions{}
 	jsonOutput, verbose := false, false
 	seen := make(map[string]bool)
 	for i := 1; i < len(args); i++ {
@@ -44,27 +48,36 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		if options && strings.HasPrefix(arg, "--") {
 			name, value, hasValue := strings.Cut(arg, "=")
-			if name != "--year-start" && (command != "scan" || (name != "--mode" && name != "--threshold" && name != "--json" && name != "--verbose")) {
+			allowed := name == "--year-start" || (command != "inspect" && (name == "--mode" || name == "--threshold" || name == "--json" || name == "--verbose")) ||
+				(command == "split" && (name == "--output" || name == "--min-duration" || name == "--dry-run" || name == "--overwrite" || name == "--verify"))
+			if !allowed {
 				return fmt.Errorf("unknown %s option %q", command, arg)
 			}
 			if seen[name] {
 				return fmt.Errorf("%s specified more than once", name)
 			}
 			seen[name] = true
-			if name == "--json" || name == "--verbose" {
+			if name == "--json" || name == "--verbose" || name == "--dry-run" || name == "--overwrite" || name == "--verify" {
 				if hasValue {
 					return fmt.Errorf("%s does not accept a value", name)
 				}
-				if name == "--json" {
+				switch name {
+				case "--json":
 					jsonOutput = true
-				} else {
+				case "--verbose":
 					verbose = true
+				case "--dry-run":
+					split.dryRun = true
+				case "--overwrite":
+					split.overwrite = true
+				case "--verify":
+					// Verification is mandatory, including when this flag is absent.
 				}
 				continue
 			}
 			if !hasValue {
 				i++
-				if i == len(args) {
+				if i == len(args) || strings.HasPrefix(args[i], "--") {
 					return fmt.Errorf("%s requires a value", name)
 				}
 				value = args[i]
@@ -87,6 +100,17 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 				if err != nil || scan.threshold < 0 {
 					return fmt.Errorf("invalid --threshold %q: expected a nonnegative duration", value)
 				}
+			case "--output":
+				if strings.TrimSpace(value) == "" {
+					return fmt.Errorf("--output requires a directory")
+				}
+				split.output = value
+			case "--min-duration":
+				var err error
+				split.minDuration, err = time.ParseDuration(value)
+				if err != nil || split.minDuration < 0 {
+					return fmt.Errorf("invalid --min-duration %q: expected a nonnegative duration", value)
+				}
 			}
 			continue
 		}
@@ -98,8 +122,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if path == "" {
 		return fmt.Errorf("expected one source file: dvsplit %s [options] <file.avi>", command)
 	}
+	if command == "split" && split.output == "" {
+		return fmt.Errorf("split requires --output <directory>")
+	}
 	var scanConfig *scanOptions
-	if command == "scan" {
+	if command != "inspect" {
 		scanConfig = &scan
 	}
 	f, err := os.Open(path)
@@ -107,12 +134,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("open source: %w", err)
 	}
 	defer f.Close()
-	a, err := readAVI(ctx, f, yearStart, scanConfig, false)
+	a, err := readAVI(ctx, f, yearStart, scanConfig, command == "split")
 	if err != nil {
 		return err
 	}
 	if command == "scan" {
 		return writeScan(ctx, out, a, path, yearStart, jsonOutput, verbose)
+	}
+	if command == "split" {
+		return splitAVI(ctx, a, path, split, jsonOutput, verbose, out, errOut)
 	}
 	return writeInspection(out, a, path, yearStart)
 }

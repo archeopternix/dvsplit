@@ -2,13 +2,20 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Inspect Blumau.avi",
+            "name": "Split Blumau.avi",
             "type": "go",
             "request": "launch",
             "mode": "auto",
             "program": "${workspaceFolder}",
             "cwd": "${workspaceFolder}",
-            "args": ["scan", "test/Blumau.avi","--verbose"],
+            "args": [
+                "split",
+                "${workspaceFolder}/test/Blumau.avi",
+                "--output",
+                "${workspaceFolder}/test/Blumau",
+                "--verbose",
+                "--verify"
+            ]
         }
     ]
 }

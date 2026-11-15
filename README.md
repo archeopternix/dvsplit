@@ -1,7 +1,7 @@
 # dvsplit
 
-A standalone Go CLI for inspecting DV25 AVI files and detecting scenes from their
-recording metadata. Lossless splitting is planned for later implementation phases.
+A standalone Go CLI for inspecting DV25 AVI files, detecting scenes from their
+recording metadata, and splitting them without re-encoding.
 
 Requires Go 1.27 or newer. Uses only the standard library, without CGO or external
 runtime tools. Windows is the primary platform; the implementation uses portable Go.
@@ -13,6 +13,8 @@ go build -o dvsplit.exe .
 .\dvsplit.exe scan "D:\DV\Tape001.avi"
 .\dvsplit.exe scan "D:\DV\Tape001.avi" --verbose
 .\dvsplit.exe scan --mode datecode --threshold 2s --json "D:\DV\Tape001.avi"
+.\dvsplit.exe split "D:\DV\Tape001.avi" --output "D:\DV\Tape001" --dry-run
+.\dvsplit.exe split "D:\DV\Tape001.avi" --output "D:\DV\Tape001" --verify
 .\dvsplit.exe --help
 ```
 
@@ -127,9 +129,9 @@ Detection runs during sequential traversal and retains scene summaries rather th
 frame payloads or a per-frame metadata index. It does not decode or repair video.
 Metadata discontinuities indicate possible recording boundaries; continuous
 metadata can conceal real camera starts/stops, and clock adjustments can create
-boundaries unrelated to camera starts. The `split` command is not implemented.
+boundaries unrelated to camera starts.
 
-Phase 4 provides an internal AVI writer, without a new CLI command. It plans a
+Phase 4 provides the AVI writer used by `split`. It plans a
 frame interval, retains ordered packet references, and copies complete DV frames
 and separate audio sample spans through a bounded buffer. It preserves the source
 AVI type, stream order, full stream configuration, and recognized `INFO`, `strn`,
@@ -155,15 +157,61 @@ Output is written to a temporary file in the destination directory, finalized,
 flushed, reopened, and checked for stream configuration, lengths, packet order,
 chunk/index validity, and separate DV/audio SHA-256 matches. Index warnings fail
 output verification. Publication uses a hard link followed by temporary-file
-removal, so an existing destination cannot be overwritten in a race. Filesystems
-without hard-link support fail explicitly. Failure or cancellation removes the
+removal by default, so an existing destination cannot be overwritten in a race.
+Explicit overwrite uses native rename after verification. Filesystems without
+the required publication support fail explicitly. Failure or cancellation removes the
 temporary output; source files and existing destinations are preserved. Packet
 references and output index state consume memory proportional to packet count.
+
+Phase 5 adds `split <source.avi> --output <directory>`. The destination is required
+and is created only after all intervals, target paths, source aliases, and existing
+file conflicts have passed preflight. Every exported scene preserves the source
+AVI type and separate audio streams. Filenames use `YYYY-MM-DD_HHMMSS_NNN.avi`
+from the exact starting frame's recording timestamp; otherwise they use a
+Windows-safe source stem and sequence number. Numbers have at least three digits.
+The source and its timestamps are preserved; recording times are not assigned as
+output filesystem timestamps.
+
+Split accepts the same `--mode`, `--threshold`, and `--year-start` settings as scan,
+plus:
+
+- `--min-duration <duration>` (default `0s`, nonnegative) merges short scenes
+  without discarding frames. Working left to right, a short first scene absorbs
+  following scenes until it reaches the minimum or is the only scene. Other short
+  scenes merge into their predecessor. Comparisons use exact rational duration;
+  a scene equal to the minimum is retained. Merged scenes keep their earliest
+  frame's metadata/reason and are reindexed. One final scene may remain below the
+  requested minimum when the whole source is shorter.
+- `--dry-run` detects, merges, preflights, and lists output files without creating
+  directories or media. Collision checks still apply. It does not prove filesystem
+  write permissions or perform output hashing, and reports verification as false.
+- `--overwrite` permits replacement of existing regular output files after the
+  temporary replacement passes every verification check. It never deletes an old
+  output first. Source aliases, symlinks, and directories are rejected; a failed
+  verification leaves an existing destination intact. Without this flag, any
+  existing target aborts preflight before another scene is written.
+- `--verify` explicitly requests the SHA-256 checks that are always enabled.
+  Omitting it does not weaken verification.
+- `--json` emits one final result on stdout with source/output paths, source format,
+  scenes, warnings, and a nullable error. Scene records include `output_file`,
+  `status`, and `verified`; statuses are `planned`, `written`, `failed`, and
+  `not_started`. Dry-run scenes are planned/unverified. Export-time failures return
+  a nonzero exit with completed and remaining scenes represented in JSON. Argument,
+  source-reading, and preflight failures use stderr and do not produce a result.
+- `--verbose` adds detailed frame bounds, reasons, and progress. Progress/warnings
+  go to stderr, keeping JSON stdout clean.
+
+Exports run sequentially. On failure or cancellation, completed scenes remain and
+incomplete temporary files are removed. Unrelated files in the destination are
+never deleted. Repeating a split requires a new destination or explicit overwrite.
+The VS Code **Split Blumau.avi** launch exports into ignored directory
+`test/Blumau/`, with verbose reporting and verification, without overwrite. The
+first normal launch creates 11 AVI files; later launches refuse matching targets.
 
 Development checks:
 
 ```powershell
-gofmt -w main.go cli.go avi.go aviwrite.go dv.go scenes.go
+gofmt -w main.go cli.go avi.go aviwrite.go dv.go scenes.go split.go
 go build ./...
 go vet ./...
 ```
@@ -192,6 +240,17 @@ Synthetic Type-1, extensible PCM, extended stream headers, `INFO`, and odd-lengt
 stream-name metadata were also checked. Overwrite/alias attempts, unsafe audio
 timing, unsupported PCM subtypes, undersized segments, mid-copy cancellation,
 payload corruption, and incorrect index durations were rejected or detected.
+
+The split CLI was manually checked with the sample in temporary directories.
+Default splitting produced 11 verified files; `--min-duration 6s` produced six
+intervals starting at 0, 249, 415, 1195, 1559, and 2147. Independent concatenated
+DV/audio hashes for both runs match the source, with all 2,466 frames and
+4,734,720 PCM sample frames retained. Dry-run created nothing. A conflict at the
+last filename prevented every export; source hard-link aliases were rejected even
+with overwrite enabled. Explicit overwrite replaced temporary sentinel outputs.
+Temporary manual probes checked partial-failure JSON for cancellation, a target
+created after preflight, and a source-change rejection: completed outputs survived,
+incomplete temporaries were removed, and existing targets stayed intact.
 
 Independent headless mpv seek/decode checks succeeded for classic, segmented,
 synthetic Type-1, and extensible-PCM outputs, including a seek to 19:10 in the

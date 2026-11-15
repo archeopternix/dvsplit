@@ -764,11 +764,29 @@ func (p *aviOutputPlan) equalChunk(a *aviReader, output, source aviChunk, skip i
 	return nil
 }
 
-// export publishes only a verified output; hard linking prevents overwrite races.
-func (p *aviOutputPlan) export(ctx context.Context, destination string) (err error) {
-	if _, err := os.Lstat(destination); err == nil {
+func checkDestination(destination string, source os.FileInfo, overwrite bool) error {
+	info, err := os.Lstat(destination)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("destination is not a regular file: %s", destination)
+	}
+	if os.SameFile(info, source) {
+		return fmt.Errorf("destination aliases source: %s", destination)
+	}
+	if !overwrite {
 		return fmt.Errorf("destination already exists: %s", destination)
-	} else if !os.IsNotExist(err) {
+	}
+	return nil
+}
+
+// export publishes only a verified output; existing files remain until replacement.
+func (p *aviOutputPlan) export(ctx context.Context, destination string, overwrite bool) (err error) {
+	if err := checkDestination(destination, p.source.info, overwrite); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(destination), ".dvsplit-*.tmp")
@@ -816,7 +834,14 @@ func (p *aviOutputPlan) export(ctx context.Context, destination string) (err err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Link(name, destination); err != nil {
+	if err := checkDestination(destination, p.source.info, overwrite); err != nil {
+		return err
+	}
+	if overwrite {
+		if err := os.Rename(name, destination); err != nil {
+			return fmt.Errorf("replace verified output: %w", err)
+		}
+	} else if err := os.Link(name, destination); err != nil {
 		return fmt.Errorf("publish output without overwrite: %w", err)
 	}
 	return nil
