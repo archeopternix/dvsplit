@@ -22,6 +22,7 @@ type aviStream struct {
 	format               []byte
 	packets, bytes       int64
 	first                aviChunk
+	metadata             dvSummary
 	hasHeader, hasFormat bool
 }
 
@@ -48,9 +49,10 @@ type aviReader struct {
 	profile          dvProfile
 	indexDescription string
 	warnings         []string
+	yearStart        int
 }
 
-func inspectAVI(ctx context.Context, path string) (*aviReader, error) {
+func inspectAVI(ctx context.Context, path string, yearStart int) (*aviReader, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open source: %w", err)
@@ -63,7 +65,7 @@ func inspectAVI(ctx context.Context, path string) (*aviReader, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("source must be a regular AVI file")
 	}
-	a := &aviReader{ctx: ctx, r: f, size: info.Size(), video: -1}
+	a := &aviReader{ctx: ctx, r: f, size: info.Size(), video: -1, yearStart: yearStart}
 	for pos := int64(0); pos < a.size; {
 		c, err := a.chunk(pos, a.size)
 		if err != nil {
@@ -313,9 +315,15 @@ func (a *aviReader) parseChunk(c aviChunk, parent string, stream int) error {
 			if err != nil {
 				return err
 			}
-			if _, err := dvHeaderProfile(header, uint32(c.size)); err != nil {
+			profile, err := dvHeaderProfile(header, uint32(c.size))
+			if err != nil {
 				return fmt.Errorf("DV packet at offset %d: %w", c.offset, err)
 			}
+			metadata, err := readDVMetadata(a.ctx, a.r, c.offset, profile, a.yearStart)
+			if err != nil {
+				return fmt.Errorf("DV frame %d at offset %d: %w", s.packets, c.offset, err)
+			}
+			s.metadata.add(metadata, s.packets)
 		} else if s.kind != "auds" || suffix != "wb" {
 			return fmt.Errorf("unsupported chunk %q for stream type %q", c.id, s.kind)
 		}
