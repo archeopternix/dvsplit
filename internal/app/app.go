@@ -24,7 +24,7 @@ func Scan(ctx context.Context, path string, options SplitOptions) (*SplitResult,
 	return split(ctx, path, options, nil, true)
 }
 
-func openScan(ctx context.Context, path string, options ScanOptions, retain bool) (*media.Source, media.Summary, []scenes.Scene, error) {
+func openScan(ctx context.Context, path string, options ScanOptions) (*media.Source, media.Summary, []scenes.Scene, error) {
 	if options.Mode == "" {
 		options.Mode = "auto"
 	}
@@ -33,7 +33,7 @@ func openScan(ctx context.Context, path string, options ScanOptions, retain bool
 		return nil, media.Summary{}, nil, fmt.Errorf("invalid scene detection options")
 	}
 	detectors := make(map[int]*scenes.Detector)
-	a, err := media.Open(ctx, path, media.ReadOptions{RetainPackets: retain,
+	a, err := media.Open(ctx, path, media.ReadOptions{RetainPackets: true,
 		VisitFrame: func(frame media.Frame) error {
 			d := detectors[frame.Stream]
 			if d == nil {

@@ -25,11 +25,16 @@ go build -o dvsplit.exe ./cmd/dvsplit
 ```
 
 Move the executable to a directory on your `PATH`, or invoke it by its path.
-dvsplit uses only the Go standard library and requires no CGO, FFmpeg, or other
-runtime tools. Windows is the primary platform; the Go implementation is portable
+dvsplit uses the pinned pure-Go [gompeg](https://github.com/archeopternix/gompeg)
+`avi`/`dv` packages for container and DV structure handling; those packages use
+only the Go standard library. No CGO, FFmpeg, or other runtime tools are required.
+Windows is the primary platform; the Go implementation is portable
 to Linux and macOS. On those systems, build with `go build -o dvsplit ./cmd/dvsplit`.
 
 For development, use `go run ./cmd/dvsplit <command> [options]`.
+If gompeg requires repository authentication, configure Git access and set
+`GOPRIVATE=github.com/archeopternix/gompeg` before fetching dependencies.
+Running a built executable requires no network access.
 
 ## Usage
 
@@ -127,6 +132,8 @@ or `not_started`; written files are verified. Export failures return a nonzero
 exit code and a partial result. Argument, source-reading, and preflight failures
 report an error on stderr without a JSON result. Split progress goes to stderr;
 `--verbose` does not add text to JSON stdout.
+Verbose split progress includes frame intervals and verification status; the
+streaming writer does not provide a precomputed output-byte estimate.
 
 ## Supported formats and limitations
 
@@ -136,10 +143,16 @@ report an error on stderr without a JSON result. Split progress goes to stderr;
 - Separate Type-2 audio must be PCM or extensible PCM with consistent timing.
 - Unsupported codecs, ambiguous layouts, malformed media, and unsafe audio timing
   produce errors. dvsplit does not capture tapes, transcode, or repair recordings.
+- gompeg bounds streams to 32, retained headers/metadata to 4 MiB, and RIFF/movi
+  ranges to 1,024. Output segments are at most 1 GiB and 65,536 index entries.
+  Capacity limits fail explicitly. Input indexes can be absent, invalid, or
+  unverified with warnings; exported files require valid indexes and no AVI
+  diagnostics after complete readback.
 
-The primary real-world validation source is PAL Type-2. NTSC, Type-1, extensible
-PCM, multiple separate audio streams, and large files have synthetic coverage;
-real-world playback interoperability for those cases remains unvalidated.
+The gompeg integration's manual verification and remaining gaps are recorded in
+the [implementation plan](docs/implement_gompeg_plan.md). Earlier validation used
+PAL Type-2 capture media and synthetic cases; those results do not establish
+interoperability for every format after changing the container implementation.
 
 Implementation details are documented in the Go packages
 [`internal/media`](internal/media/api.go), [`internal/scenes`](internal/scenes/scenes.go),

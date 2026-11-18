@@ -3,7 +3,8 @@
 // Reading traverses RIFF/AVIX media chunks using 64-bit offsets and bounded reads.
 // Frame counts come from sequential traversal, independent of optional indexes.
 // Legacy idx1 and OpenDML index layouts, references, and durations are checked;
-// malformed optional indexes and declared-count disagreements produce warnings.
+// malformed/unverified optional indexes and declared-count disagreements produce
+// warnings. gompeg/avi and gompeg/dv perform container and DV structure validation.
 // Invalid container boundaries, incomplete DV packets, ambiguous stream layouts,
 // and inconsistent profiles fail explicitly. Profiles come from validated VAUX
 // source packs; the first frame may lack one, but some frame must supply it.
@@ -20,11 +21,13 @@
 //
 // Exports preserve complete DV payloads, stream order/configuration, and recognized
 // INFO, strn, strd, and vprp metadata while rebuilding headers and indexes.
-// Source padding and other optional chunks are not copied. Buffered DV frames
+// Source padding and unknown optional chunks are not copied. All DV frames
 // undergo full DIF block identifier checks; payloads and concealment flags are
 // never repaired. Small outputs use classic AVI; larger ones use OpenDML RIFF/AVIX
-// segments capped at 1 GiB. Planning retains packet references and index state,
-// using memory proportional to packet count rather than media payload size.
+// segments capped at 1 GiB. Planning retains only packet references, using memory
+// proportional to packet count rather than media payload size. The writer retains
+// bounded segment index state. Preflight validates output configuration without
+// filesystem writes.
 //
 // Separate Type-2 audio must be PCM or extensible PCM with unambiguous timing.
 // Declared and payload sample totals must agree, with video/audio durations
@@ -44,7 +47,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strings"
 )
 
 // ReadOptions controls metadata interpretation, frame visits, and packet retention.
@@ -104,7 +106,7 @@ func Open(ctx context.Context, path string, options ReadOptions) (*Source, error
 	if err != nil {
 		return nil, fmt.Errorf("open source: %w", err)
 	}
-	a, err := readAVI(ctx, f, options.YearStart, options.VisitFrame, options.RetainPackets)
+	a, err := readAVI(ctx, f, options)
 	if err != nil {
 		_ = f.Close()
 		return nil, err
@@ -114,27 +116,13 @@ func Open(ctx context.Context, path string, options ReadOptions) (*Source, error
 
 // Close releases the source file handle.
 func (a *Source) Close() error {
-	if f, ok := a.r.(*os.File); ok {
-		return f.Close()
-	}
-	return nil
+	return a.f.Close()
 }
 
 // Summary returns independent descriptive values, without exposing parser state.
 func (a *Source) Summary() Summary {
-	v, p := a.streams[a.video], a.profile
-	container := "AVI"
-	if a.openDML {
-		container = "OpenDML AVI"
-	}
-	return Summary{
-		Source: a.r.(*os.File).Name(), YearStart: a.yearStart,
-		Format:  Format{container, strings.ToLower(v.handler), a.dvType, p.System, p.Width, p.Height, p.Rate, p.Scale, v.packets},
-		Profile: p, VideoStream: a.video, AudioStreams: append([]int{}, a.audio...),
-		IndexDescription: a.indexDescription,
-		Metadata:         v.metadata, Warnings: append([]string{}, a.warnings...),
-	}
+	s := a.summary
+	s.AudioStreams = append([]int{}, s.AudioStreams...)
+	s.Warnings = append([]string{}, s.Warnings...)
+	return s
 }
-
-// ByteSize reports the complete planned output size, including headers and indexes.
-func (p *OutputPlan) ByteSize() int64 { return p.size }

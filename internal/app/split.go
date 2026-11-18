@@ -49,7 +49,6 @@ type Progress struct {
 	Detected, Total int
 	MinDuration     time.Duration
 	Scene           SplitScene
-	Bytes           int64
 }
 
 func sceneFilename(source string, s scenes.Scene) string {
@@ -105,7 +104,7 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 	if options.Output == "" {
 		options.Output = filepath.Dir(source)
 	}
-	a, summary, detected, err := openScan(ctx, source, options.ScanOptions, true)
+	a, summary, detected, err := openScan(ctx, source, options.ScanOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +131,7 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 		if err := a.CheckDestination(target, options.Overwrite); err != nil {
 			return nil, err
 		}
-		plan, err := a.Plan(s.StartFrame, s.EndFrame, 0)
+		plan, err := a.Plan(s.StartFrame, s.EndFrame)
 		if err != nil {
 			return nil, fmt.Errorf("plan scene %d: %w", s.Index, err)
 		}
@@ -143,13 +142,13 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 		}
 		result.Scenes[i] = SplitScene{Scene: s, OutputFile: target, Status: status}
 	}
-	notify := func(stage string, scene SplitScene, bytes int64) error {
+	notify := func(stage string, scene SplitScene) error {
 		if progress == nil {
 			return nil
 		}
-		return progress(Progress{stage, summary, len(detected), len(intervals), options.MinDuration, scene, bytes})
+		return progress(Progress{stage, summary, len(detected), len(intervals), options.MinDuration, scene})
 	}
-	if err := notify("planned", SplitScene{}, 0); err != nil {
+	if err := notify("planned", SplitScene{}); err != nil {
 		return nil, err
 	}
 	var exportErr error
@@ -169,7 +168,7 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 				exportErr = err
 				break
 			}
-			exportErr = notify("writing", *s, plan.ByteSize())
+			exportErr = notify("writing", *s)
 			if exportErr == nil {
 				exportErr = plan.Export(ctx, s.OutputFile, options.Overwrite)
 			}
@@ -179,7 +178,7 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 				break
 			}
 			s.Status, s.Verified = "written", true
-			exportErr = notify("verified", *s, plan.ByteSize())
+			exportErr = notify("verified", *s)
 		}
 	}
 	if exportErr != nil {

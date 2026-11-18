@@ -151,7 +151,7 @@ Options may precede or follow the filename. Use -- to end options.`
 				return err
 			}
 			if verbose {
-				_, err := fmt.Fprintf(errOut, "  Frames [%d, %d), %d planned bytes\n", p.Scene.StartFrame, p.Scene.EndFrame, p.Bytes)
+				_, err := fmt.Fprintf(errOut, "  Frames [%d, %d)\n", p.Scene.StartFrame, p.Scene.EndFrame)
 				return err
 			}
 		case "verified":

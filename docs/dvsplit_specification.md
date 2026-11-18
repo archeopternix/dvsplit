@@ -3,7 +3,7 @@
 **Version:** 1.0  
 **Implementation target:** Codex / Go 1.27  
 **Platform:** Windows, portable to Linux and macOS  
-**Dependencies:** Go standard library only  
+**Dependencies:** Go standard library and pinned pure-Go gompeg `avi`/`dv` packages<br>
 **License:** MIT
 
 ## 1. Objective
@@ -135,7 +135,9 @@ Do not detect PAL/NTSC only from frame size. Use rational frame rates internally
 
 ## 4. AVI Container Reader
 
-Implement a small native RIFF/AVI parser.
+Use `github.com/archeopternix/gompeg/avi` for RIFF/AVI traversal and validation,
+with its `dv` package validating complete DV25 packets. Keep application metadata
+interpretation in dvsplit; do not duplicate the library's container or DIF parser.
 
 ### Required RIFF structures
 
@@ -186,6 +188,13 @@ Use `int64` file offsets throughout. Validate all chunk offsets and lengths agai
 - Recover useful information from valid AVI structures even if an optional index is missing.
 - For files without a usable index, provide a bounded sequential scan of the `movi` chunks.
 - Do not rely on fixed offsets within the AVI file.
+- Consume through clean EOF and require complete inspection before returning a
+  validated source. Capture the preservation header after EOF to include trailing
+  INFO metadata. Report invalid/unverified indexes and ancillary omissions as
+  warnings without claiming complete random-access coverage.
+- Honor gompeg's fixed resource limits: 32 streams, 4 MiB header/metadata budget,
+  1,024 RIFF/movi ranges, and bounded index verification and diagnostics. Report
+  suppressed diagnostics; never describe budget-limited indexes as validated.
 
 ### 4.2 Frame indexing
 
@@ -266,7 +275,10 @@ Timecode is not a calendar timestamp.
 
 ### 5.3 Performance
 
-Reading all DV frame data is unnecessary for metadata scanning. Read only the DIF regions required for metadata extraction when offsets are known and validated. Implement a fallback for unusual but valid DV pack placement.
+gompeg reads and validates complete DV packets during traversal. Extract recording
+metadata directly from those buffered packets, visiting the actual subcode, VAUX,
+and AAUX regions. Discard payload buffers after each packet; retain only packet
+references for export. Do not reread metadata regions or duplicate DIF validation.
 
 ## 6. Scene Detection Engine
 
@@ -335,7 +347,9 @@ Requirements:
 
 ## 7. Lossless AVI Writer
 
-Implement a native AVI writer in pure Go.
+Use `gompeg/avi.Writer` for AVI serialization and `avi.PCMRange` for consistent
+frame-to-sample interval selection. dvsplit owns source/destination safety,
+temporary files, independent readback verification, and publication.
 
 ### 7.1 Requirements
 
@@ -346,19 +360,30 @@ Implement a native AVI writer in pure Go.
 - Finalize headers and indexes before reporting success.
 
 Use file seeking to update headers and indexes after writing media data.
+Preflight each selected interval and validate the complete writer configuration
+without creating files or directories. Reader acceptance does not establish writer
+support for nonzero stream starts or AVI/stream preroll. Do not retain a custom AVI
+layout planner or perform dry-run serialization to estimate output bytes; verbose
+progress reports frame intervals and verification status.
 
 ### 7.2 Output container limits
 
 - Support standard AVI output for small scenes.
 - Support OpenDML output for scenes exceeding classic AVI/RIFF size limits.
 - Use safe segment sizes below the 32-bit RIFF size limit.
+- Use the writer's Auto mode, with segments capped at 1 GiB or 65,536 index
+  entries and at most 1,024 segments; report capacity failures explicitly.
 - OpenDML output must include appropriate RIFF/AVIX structures and valid stream indexes.
 
 Large source AVI support alone is insufficient: output scenes may themselves exceed 4 GB.
 
 ### 7.3 Atomic output
 
-Write scenes to temporary files inside the destination directory. Rename only after successful finalization and validation.
+Write scenes to temporary files inside the destination directory. Require
+successful writer finalization, sync/close the file, then reopen for verification.
+Publish with a hard link when overwrite is disabled so a raced destination cannot
+be overwritten; use rename for explicit overwrite only after validation. Recheck
+destination aliases and source size/modification time before publication.
 
 On failure:
 
@@ -380,6 +405,12 @@ For every exported scene verify:
 The compressed DV frame payload must be bit-for-bit identical to the corresponding source frames.
 
 For every export, compare source and destination DV payloads using standard-library SHA-256. For Type-2, independently verify separate audio payload preservation and synchronization. Container headers and indexes are expected to differ.
+Readback must reach clean EOF with complete inspection, valid indexes, no AVI
+diagnostics, and no suppressed diagnostics. Verify observed and declared lengths,
+stream configuration/order, recognized file/stream metadata, packet order/sizes,
+and separate per-stream payload hashes. Compare preserved header fields while
+allowing documented writer-generated fields to change. Clean EOF and matching
+hashes alone do not establish structural validity.
 
 ## 8. File Naming
 
@@ -492,7 +523,7 @@ Build the executable with `go build -o dvsplit.exe ./cmd/dvsplit`, or run it wit
 ### Go
 
 - Target Go 1.27.
-- Use idiomatic Go and standard library only.
+- Use idiomatic Go, the standard library, and the pinned gompeg `avi`/`dv` packages.
 - No CGO, external executable, shell command, FFmpeg binding, or Python.
 - No global mutable singletons, dependency injection frameworks, generic frameworks, or speculative extensibility.
 - No reflection unless necessary.
@@ -538,6 +569,11 @@ payloads remained unchanged after restructuring. A repeated-sample output over
 4 GiB passed readback, indexes, lengths, and hashes again. See README for the
 validation scope; real-world NTSC, Type-1, extensible PCM, multiple audio streams,
 and large camera-source interoperability remain unvalidated.
+
+Those probes describe the earlier implementation. The gompeg integration's
+current manual verification and remaining gaps are recorded in
+`docs/implement_gompeg_plan.md`; earlier outcomes are not automatically evidence
+for the replacement reader/writer.
 
 ## 13. Manual Acceptance Scenarios
 
@@ -600,7 +636,7 @@ Implement `dvsplit` according to this specification.
 - No FFmpeg or other external executables.
 - No external command execution.
 - No external runtime dependencies.
-- Standard library only.
+- Only the standard library and pinned pure-Go gompeg `avi`/`dv` dependencies.
 - No GUI.
 - No new automated tests without explicit instruction.
 - No unnecessary abstractions.

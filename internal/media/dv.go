@@ -1,9 +1,7 @@
 package media
 
 import (
-	"context"
 	"fmt"
-	"io"
 	"time"
 )
 
@@ -15,21 +13,6 @@ type Profile struct {
 	Rate      uint32
 	Scale     uint32
 	FrameSize uint32
-}
-
-func dvHeaderProfile(header []byte, size uint32) (Profile, error) {
-	// DSF in the DIF header identifies the television system independently of size.
-	if header[0]&0xe0 != 0 || header[1]>>4 != 0 || header[2] != 0 {
-		return Profile{}, fmt.Errorf("invalid first DIF header")
-	}
-	p := Profile{"NTSC", 720, 480, 30000, 1001, 120000}
-	if header[3]&0x80 != 0 {
-		p = Profile{"PAL", 720, 576, 25, 1, 144000}
-	}
-	if size != p.FrameSize {
-		return Profile{}, fmt.Errorf("%s DV25 frame requires %d bytes, got %d", p.System, p.FrameSize, size)
-	}
-	return p, nil
 }
 
 // Metadata field indexes.
@@ -176,75 +159,16 @@ func (m *Metadata) pack(pack []byte, profile Profile, yearStart int) {
 	f.add(value)
 }
 
-func dvDIFID(b []byte, section, sequence, block int) error {
-	if int(b[0]>>5) != section || int(b[1]>>4) != sequence || int(b[2]) != block {
-		return fmt.Errorf("invalid DIF ID %02x %02x %02x; expected section %d, sequence %d, block %d", b[0], b[1], b[2], section, sequence, block)
-	}
-	return nil
-}
-
-// Check IDs while an export frame is already buffered. Payload status and
-// concealment flags remain untouched; this does not decode compressed video.
-func validateDVFrame(frame []byte, number, offset int64) error {
-	for sequence := 0; sequence < len(frame)/(150*80); sequence++ {
-		for block := range 150 {
-			section, id := 0, 0
-			switch {
-			case block == 1 || block == 2:
-				section, id = 1, block-1
-			case block >= 3 && block < 6:
-				section, id = 2, block-3
-			case block >= 6 && (block-6)%16 == 0:
-				section, id = 3, (block-6)/16
-			case block >= 6:
-				section, id = 4, ((block-6)/16)*15+(block-6)%16-1
-			}
-			pos := (sequence*150 + block) * 80
-			if err := dvDIFID(frame[pos:], section, sequence, id); err != nil {
-				return fmt.Errorf("source frame %d at offset %d, sequence %d block %d: %w", number, offset+int64(pos), sequence, block, err)
-			}
-		}
-	}
-	return nil
-}
-
-func readDVMetadata(ctx context.Context, r io.ReaderAt, offset int64, profile Profile, yearStart int) (Metadata, bool, error) {
+// readDVMetadata interprets packs only after gompeg has validated the full frame.
+func readDVMetadata(frame []byte, profile Profile, yearStart int) (Metadata, bool) {
 	var vaux, subcode, audio Metadata
 	var sourceFound bool
-	if yearStart < 1 || yearStart > 9900 {
-		return vaux, false, fmt.Errorf("year window must lie within years 1-9999")
-	}
-	// Six initial DIF blocks contain the header, subcode, and VAUX. Audio
-	// blocks are interleaved with video; only their ID and AAUX pack are read.
-	var prefix [6 * 80]byte
-	var aaux [8]byte
-	for sequence := 0; sequence < int(profile.FrameSize)/(150*80); sequence++ {
-		if err := ctx.Err(); err != nil {
-			return vaux, false, err
-		}
-		base := offset + int64(sequence*150*80)
-		if _, err := r.ReadAt(prefix[:], base); err != nil {
-			return vaux, false, fmt.Errorf("read metadata at offset %d: %w", base, err)
-		}
-		for block := range 6 {
-			b := prefix[block*80 : (block+1)*80]
-			section, number := 0, 0
-			if block == 1 || block == 2 {
-				section, number = 1, block-1
-			} else if block >= 3 {
-				section, number = 2, block-3
-			}
-			if err := dvDIFID(b, section, sequence, number); err != nil {
-				return vaux, false, fmt.Errorf("metadata at offset %d: %w", base+int64(block*80), err)
-			}
-			switch section {
-			case 0:
-				if (b[3]&0x80 != 0) != (profile.System == "PAL") {
-					return vaux, false, fmt.Errorf("DIF system changes at offset %d", base)
-				}
-			case 1:
+	for sequence := 0; sequence < len(frame)/(150*80); sequence++ {
+		base := sequence * 150 * 80
+		for block := 1; block < 6; block++ {
+			b := frame[base+block*80 : base+(block+1)*80]
+			if block < 3 {
 				for pos := 6; pos < 6+6*8; pos += 8 {
-					// Subcode packs also carry recording metadata on some cameras.
 					pack := b[pos : pos+5]
 					switch pack[0] {
 					case 0x13, 0x62, 0x63:
@@ -253,14 +177,11 @@ func readDVMetadata(ctx context.Context, r io.ReaderAt, offset int64, profile Pr
 						audio.pack(pack, profile, yearStart)
 					}
 				}
-			case 2:
+			} else {
 				for pos := 3; pos+5 <= len(b); pos += 5 {
 					pack := b[pos : pos+5]
 					if pack[0] == 0x60 {
 						sourceFound = true
-					}
-					if pack[0] == 0x60 && (pack[3]&0x1f != 0 || (pack[3]&0x20 != 0) != (profile.System == "PAL")) {
-						return vaux, false, fmt.Errorf("inconsistent DV25 VAUX source at offset %d", base+int64(block*80+pos))
 					}
 					if pack[0] == 0x62 || pack[0] == 0x63 {
 						vaux.pack(pack, profile, yearStart)
@@ -269,18 +190,10 @@ func readDVMetadata(ctx context.Context, r io.ReaderAt, offset int64, profile Pr
 			}
 		}
 		for block := range 9 {
-			pos := base + int64((6+block*16)*80)
-			if err := ctx.Err(); err != nil {
-				return vaux, false, err
-			}
-			if _, err := r.ReadAt(aaux[:], pos); err != nil {
-				return vaux, false, fmt.Errorf("read AAUX at offset %d: %w", pos, err)
-			}
-			if err := dvDIFID(aaux[:], 3, sequence, block); err != nil {
-				return vaux, false, fmt.Errorf("AAUX at offset %d: %w", pos, err)
-			}
-			if aaux[3] == 0x52 || aaux[3] == 0x53 {
-				audio.pack(aaux[3:], profile, yearStart)
+			pos := base + (6+block*16)*80 + 3
+			pack := frame[pos : pos+5]
+			if pack[0] == 0x52 || pack[0] == 0x53 {
+				audio.pack(pack, profile, yearStart)
 			}
 		}
 	}
@@ -309,7 +222,7 @@ func readDVMetadata(ctx context.Context, r io.ReaderAt, offset int64, profile Pr
 			result[field].AudioFallback = priority == 1
 		}
 	}
-	return result, sourceFound, nil
+	return result, sourceFound
 }
 
 // Count reports occurrences and their first source frame.
