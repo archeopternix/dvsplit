@@ -418,28 +418,22 @@ hashes alone do not establish structural validity.
 
 ## 8. File Naming
 
-Default format: `YYYY-MM-DD_HHMMSS_NNN.avi`.
+Outputs use `<source-stem>_<scene-number>.<ext>`, with `.avi` for DV AVI and
+`.m2t` for HDV.
 
 Example:
-
-```text
-1998-07-12_102315_001.avi
-```
-
-Rules:
-
-- Use recorded date/time if available.
-- Include a sequence number for uniqueness.
-- Never overwrite automatically.
-- Sanitize filenames for Windows.
-- Preserve source order.
-
-If the recording timestamp is unavailable:
 
 ```text
 Tape001_001.avi
 Tape001_002.avi
 ```
+
+Rules:
+
+- Use the source filename without its extension.
+- Number scenes in source order starting at `001`, padded to at least three digits.
+- Never overwrite automatically.
+- Sanitize filenames for Windows.
 
 Optionally allow recording timestamp to be written as filesystem modification time, but only on explicit request and when unambiguous.
 

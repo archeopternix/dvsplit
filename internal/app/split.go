@@ -53,25 +53,20 @@ type Progress struct {
 	Scene           SplitScene
 }
 
-func sceneFilename(source string, s scenes.Scene, extension string) string {
-	stem := ""
-	if s.Recorded != nil {
-		stem = strings.ReplaceAll(strings.ReplaceAll(*s.Recorded, "T", "_"), ":", "")
-	} else {
-		base := filepath.Base(source)
-		stem = strings.TrimSuffix(base, filepath.Ext(base))
-		stem = strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) || strings.ContainsRune(`<>:"/\|?*`, r) {
-				return '_'
-			}
-			return r
-		}, stem)
-		stem = strings.Trim(stem, " .")
-		if stem == "" {
-			stem = "scene"
+func sceneFilename(source string, index int, extension string) string {
+	base := filepath.Base(source)
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	stem = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || strings.ContainsRune(`<>:"/\|?*`, r) {
+			return '_'
 		}
+		return r
+	}, stem)
+	stem = strings.Trim(stem, " .")
+	if stem == "" {
+		stem = "scene"
 	}
-	return fmt.Sprintf("%s_%03d%s", stem, s.Index, extension)
+	return fmt.Sprintf("%s_%03d%s", stem, index, extension)
 }
 
 func checkOutputDirectory(directory string) error {
@@ -167,7 +162,7 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		target := filepath.Join(directory, sceneFilename(source, s, extension))
+		target := filepath.Join(directory, sceneFilename(source, s.Index, extension))
 		if err := a.CheckDestination(target, options.Overwrite); err != nil {
 			return nil, err
 		}

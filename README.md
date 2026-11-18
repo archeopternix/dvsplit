@@ -17,10 +17,12 @@ not create a scene; without usable metadata, the entire source becomes one scene
 
 ## Installation
 
-Install [Go](https://go.dev/dl/) 1.27 or newer, then build from the repository root:
+Install [Go](https://go.dev/dl/) 1.27 or newer, then run the Windows build script
+from the repository root. It creates `dvsplit.exe` with debug information and the
+symbol table stripped.
 
 ```powershell
-go build -o dvsplit.exe ./cmd/dvsplit
+.\build.cmd
 .\dvsplit.exe --help
 ```
 
@@ -101,9 +103,10 @@ source AVI. Choose another directory by passing the same options to both command
 .\dvsplit.exe split "D:\DV\Tape001.avi" --output "D:\DV\Tape001"
 ```
 
-The output directory is created after preflight succeeds. Filenames use the exact
-first frame's recording timestamp, for example `2003-04-20_113837_001.avi`.
-If unavailable, they use the source filename stem and scene number instead.
+The output directory is created after preflight succeeds. Output filenames use
+the source filename stem and a scene number padded to at least three digits,
+starting at `001`. For example, `Tape001.avi` produces `Tape001_001.avi`, and
+`Tape001.m2t` produces `Tape001_001.m2t`.
 Recording times have no assumed timezone and are not assigned as filesystem times.
 
 Every exported file is checked automatically, including separate SHA-256 checks
