@@ -1,5 +1,9 @@
 /dvsplit
 /dvsplit.exe
+<<<<<<< HEAD
 /.cache/
 /test/Blumau.avi
 /test/Blumau/
+=======
+/test/*
+>>>>>>> 1925e6f85cc097944b5d476de7201c9013a15a56
