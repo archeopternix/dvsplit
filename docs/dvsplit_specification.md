@@ -3,7 +3,7 @@
 **Version:** 1.0  
 **Implementation target:** Codex / Go 1.27  
 **Platform:** Windows, portable to Linux and macOS  
-**Dependencies:** Go standard library and pinned pure-Go gompeg `avi`/`dv` packages<br>
+**Dependencies:** Go standard library, pinned gompeg, and go-astits/v3 packages<br>
 **License:** MIT
 
 ## 1. Objective
@@ -11,6 +11,10 @@
 Implement a standalone command-line application called `dvsplit` that reads existing DVSD AVI files, detects original camera recording boundaries using embedded DV metadata, and splits the files into separate AVI files without re-encoding or modifying the DV essence.
 
 The application is intended for archiving digitized MiniDV and DV tapes.
+
+This document describes the DV/AVI path. Content-based detection and the HDV
+MPEG-TS path are described in `docs/dvsplit_hdv_codex_spec.md`. The same `scan`
+and `split` commands select their reader by content, with extension hints.
 
 ### Core requirements
 
@@ -523,7 +527,7 @@ Build the executable with `go build -o dvsplit.exe ./cmd/dvsplit`, or run it wit
 ### Go
 
 - Target Go 1.27.
-- Use idiomatic Go, the standard library, and the pinned gompeg `avi`/`dv` packages.
+- Use idiomatic Go, the standard library, and the pinned gompeg/go-astits packages.
 - No CGO, external executable, shell command, FFmpeg binding, or Python.
 - No global mutable singletons, dependency injection frameworks, generic frameworks, or speculative extensibility.
 - No reflection unless necessary.
@@ -636,7 +640,7 @@ Implement `dvsplit` according to this specification.
 - No FFmpeg or other external executables.
 - No external command execution.
 - No external runtime dependencies.
-- Only the standard library and pinned pure-Go gompeg `avi`/`dv` dependencies.
+- Only the standard library and pinned pure-Go gompeg/go-astits dependencies.
 - No GUI.
 - No new automated tests without explicit instruction.
 - No unnecessary abstractions.

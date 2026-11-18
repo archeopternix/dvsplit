@@ -1,4 +1,6 @@
-// Package media reads and writes DV25 AVI files without decoding their payloads.
+// Package media reads and writes DV25 AVI and supported HDV MPEG transport streams
+// without decoding their payloads. Content selects the reader; extensions are hints.
+// HDV metadata and cut constraints are described in transport.go/transportwrite.go.
 //
 // Reading traverses RIFF/AVIX media chunks using 64-bit offsets and bounded reads.
 // Frame counts come from sequential traversal, independent of optional indexes.
@@ -56,7 +58,8 @@ type ReadOptions struct {
 	VisitFrame    func(Frame) error
 }
 
-// Frame describes a traversed DV frame; its source is validated before Open returns.
+// Frame describes a traversed video frame; its source is validated before Open returns.
+// HDV offsets refer to containing transport packets and metadata has GOP precision.
 type Frame struct {
 	Stream   int
 	Number   int64
@@ -69,7 +72,7 @@ type Frame struct {
 type Format struct {
 	Container string `json:"container"`
 	Codec     string `json:"codec"`
-	DVType    int    `json:"dv_type"`
+	DVType    int    `json:"dv_type,omitempty"`
 	System    string `json:"system"`
 	Width     uint32 `json:"width"`
 	Height    uint32 `json:"height"`
@@ -89,6 +92,7 @@ type Summary struct {
 	IndexDescription string
 	Metadata         MetadataSummary
 	Warnings         []string
+	Transport        *TransportInfo `json:"transport,omitempty"`
 }
 
 // Open validates a source and retains its read-only handle until Close.
@@ -106,10 +110,21 @@ func Open(ctx context.Context, path string, options ReadOptions) (*Source, error
 	if err != nil {
 		return nil, fmt.Errorf("open source: %w", err)
 	}
-	a, err := readAVI(ctx, f, options)
+	kind, packetSize, err := detectContainer(ctx, f)
+	var a *Source
+	if err == nil {
+		if kind == "AVI" {
+			a, err = readAVI(ctx, f, options)
+		} else {
+			a, err = readTransport(ctx, f, packetSize, options)
+		}
+	}
 	if err != nil {
 		_ = f.Close()
 		return nil, err
+	}
+	if warning := extensionWarning(path, kind); warning != "" {
+		a.summary.Warnings = append(a.summary.Warnings, warning)
 	}
 	return a, nil
 }
@@ -124,5 +139,10 @@ func (a *Source) Summary() Summary {
 	s := a.summary
 	s.AudioStreams = append([]int{}, s.AudioStreams...)
 	s.Warnings = append([]string{}, s.Warnings...)
+	if s.Transport != nil {
+		info := *s.Transport
+		info.Streams = append([]TransportStream{}, info.Streams...)
+		s.Transport = &info
+	}
 	return s
 }

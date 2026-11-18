@@ -19,14 +19,16 @@ type SplitOptions struct {
 	Output      string
 	MinDuration time.Duration
 	Overwrite   bool
+	Cut         string
 }
 
 // SplitScene reports the publication state of one interval.
 type SplitScene struct {
 	scenes.Scene
-	OutputFile string `json:"output_file"`
-	Status     string `json:"status"`
-	Verified   bool   `json:"verified"`
+	OutputFile string         `json:"output_file"`
+	Status     string         `json:"status"`
+	Verified   bool           `json:"verified"`
+	Cut        *media.CutInfo `json:"cut,omitempty"`
 }
 
 // SplitResult includes every planned output, including those not started after a failure.
@@ -51,7 +53,7 @@ type Progress struct {
 	Scene           SplitScene
 }
 
-func sceneFilename(source string, s scenes.Scene) string {
+func sceneFilename(source string, s scenes.Scene, extension string) string {
 	stem := ""
 	if s.Recorded != nil {
 		stem = strings.ReplaceAll(strings.ReplaceAll(*s.Recorded, "T", "_"), ":", "")
@@ -69,7 +71,7 @@ func sceneFilename(source string, s scenes.Scene) string {
 			stem = "scene"
 		}
 	}
-	return fmt.Sprintf("%s_%03d.avi", stem, s.Index)
+	return fmt.Sprintf("%s_%03d%s", stem, s.Index, extension)
 }
 
 func checkOutputDirectory(directory string) error {
@@ -98,7 +100,7 @@ func Split(ctx context.Context, source string, options SplitOptions, progress fu
 }
 
 func split(ctx context.Context, source string, options SplitOptions, progress func(Progress) error, preview bool) (*SplitResult, error) {
-	if options.MinDuration < 0 {
+	if options.MinDuration < 0 || (options.Cut != "" && options.Cut != "gop" && options.Cut != "strict") {
 		return nil, fmt.Errorf("invalid split options")
 	}
 	if options.Output == "" {
@@ -117,6 +119,44 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 		return nil, err
 	}
 	intervals := scenes.MergeShort(detected, options.MinDuration, summary.Profile)
+	cutDetails := []media.CutInfo{}
+	extension := ".avi"
+	if summary.Transport != nil {
+		extension = ".m2t"
+		policy := options.Cut
+		if policy == "" {
+			policy = "gop"
+		}
+		if policy == "strict" && len(intervals) > 1 && summary.Transport.AUXRecognized {
+			return nil, fmt.Errorf("strict camera cuts require frame-aligned AUX metadata; this Sony AUX mapping has GOP precision, use --cut gop")
+		}
+		aligned := make([]scenes.Scene, 0, len(intervals))
+		for _, s := range intervals {
+			frame, err := a.AlignFrame(s.StartFrame, policy)
+			if err != nil {
+				return nil, err
+			}
+			if frame == summary.Format.Frames || (len(aligned) > 0 && frame == aligned[len(aligned)-1].StartFrame) {
+				continue
+			}
+			if len(aligned) > 0 {
+				aligned[len(aligned)-1].EndFrame = frame
+				cutDetails[len(cutDetails)-1].DetectedEnd = s.StartFrame
+			}
+			cutDetails = append(cutDetails, media.CutInfo{Policy: policy, DetectedStart: s.StartFrame, Adjustment: frame - s.StartFrame})
+			s.StartFrame = frame
+			s.Index = len(aligned) + 1
+			aligned = append(aligned, s)
+		}
+		if _, err := a.AlignFrame(summary.Format.Frames, policy); err != nil {
+			return nil, err
+		}
+		aligned[len(aligned)-1].EndFrame = summary.Format.Frames
+		cutDetails[len(cutDetails)-1].DetectedEnd = summary.Format.Frames
+		intervals = aligned
+	} else if _, err := a.AlignFrame(0, options.Cut); err != nil {
+		return nil, err
+	}
 	result := SplitResult{Source: source, Output: directory,
 		Format: summary.Format, Scenes: make([]SplitScene, len(intervals)), Warnings: summary.Warnings, Detected: len(detected)}
 	if preview {
@@ -127,7 +167,7 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		target := filepath.Join(directory, sceneFilename(source, s))
+		target := filepath.Join(directory, sceneFilename(source, s, extension))
 		if err := a.CheckDestination(target, options.Overwrite); err != nil {
 			return nil, err
 		}
@@ -136,11 +176,18 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 			return nil, fmt.Errorf("plan scene %d: %w", s.Index, err)
 		}
 		plans[i] = plan
+		if plan.Cut != nil {
+			d := cutDetails[i]
+			plan.Cut.Policy = d.Policy
+			plan.Cut.DetectedStart = d.DetectedStart
+			plan.Cut.DetectedEnd = d.DetectedEnd
+			plan.Cut.Adjustment = d.Adjustment
+		}
 		status := "not_started"
 		if preview {
 			status = "planned"
 		}
-		result.Scenes[i] = SplitScene{Scene: s, OutputFile: target, Status: status}
+		result.Scenes[i] = SplitScene{Scene: s, OutputFile: target, Status: status, Cut: plan.Cut}
 	}
 	notify := func(stage string, scene SplitScene) error {
 		if progress == nil {

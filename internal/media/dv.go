@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// Profile describes one supported DV25 system and its rational frame rate.
+// Profile describes video dimensions and rational timing. FrameSize is DV-only.
 type Profile struct {
 	System    string
 	Width     uint32
@@ -131,10 +131,7 @@ func (m *Metadata) pack(pack []byte, profile Profile, yearStart int) {
 		}
 		value.Date = d
 	} else {
-		maximum := 29
-		if profile.System == "PAL" {
-			maximum = 24
-		}
+		maximum := nominalFPS(profile) - 1
 		c := Clock{
 			Hours: dvBCD(pack[4], 0x3f, 23), Minutes: dvBCD(pack[3], 0x7f, 59),
 			Seconds: dvBCD(pack[2], 0x7f, 59), Frames: dvBCD(pack[1], 0x3f, maximum),
@@ -278,16 +275,21 @@ func (s *MetadataSummary) add(metadata Metadata, frame int64) {
 
 // Position converts a validated SMPTE label to its frame position and day length.
 func (c Clock) Position(profile Profile) (position, day int64) {
-	fps := int64(30)
-	if profile.System == "PAL" {
-		fps = 25
-	}
+	fps := int64(nominalFPS(profile))
 	position = int64(c.Hours*3600+c.Minutes*60+c.Seconds)*fps + int64(c.Frames)
 	day = 24 * 3600 * fps
 	if c.Drop {
 		minutes := int64(c.Hours*60 + c.Minutes)
-		position -= 2 * (minutes - minutes/10)
-		day -= 2 * (24*60 - 24*6)
+		dropped := 2 * (fps / 30)
+		position -= dropped * (minutes - minutes/10)
+		day -= dropped * (24*60 - 24*6)
 	}
 	return position, day
+}
+
+func nominalFPS(profile Profile) int {
+	if profile.Scale == 0 {
+		return 0
+	}
+	return int((uint64(profile.Rate) + uint64(profile.Scale)/2) / uint64(profile.Scale))
 }

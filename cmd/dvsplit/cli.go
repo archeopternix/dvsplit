@@ -23,12 +23,13 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 --threshold <duration>       Datecode tolerance after 1s allowance (default 2s)
 --min-duration <duration>    Merge short scenes without discarding frames (default 1s)
 --overwrite                  Permit replacement of regular destination files
+--cut gop|strict              HDV cut policy (default gop; HDV only)
 --json                       Structured output on stdout
 --verbose                    Detailed inspection, frame bounds, and progress
 Options may precede or follow the filename. Use -- to end options.`
-	const scanUsage = "Usage: dvsplit scan [options] <file.avi>\n\nInspect DV25 AVI and preview scene exports without creating files." + optionsUsage
-	const splitUsage = "Usage: dvsplit split [options] <file.avi>\n\nExport scenes without re-encoding; SHA-256 verification is always enabled." + optionsUsage
-	const usage = "Usage: dvsplit scan [options] <file.avi>\n       dvsplit split [options] <file.avi>\n\nUse dvsplit <command> --help for options."
+	const scanUsage = "Usage: dvsplit scan [options] <file>\n\nInspect DV AVI or HDV MPEG-TS and preview exports without creating files.\nContent determines the format; file extensions are hints." + optionsUsage
+	const splitUsage = "Usage: dvsplit split [options] <file>\n\nExport DV AVI or HDV MPEG-TS scenes without re-encoding; SHA-256 verification is always enabled." + optionsUsage
+	const usage = "Usage: dvsplit scan [options] <file>\n       dvsplit split [options] <file>\n\nSupports DV AVI and HDV MPEG-TS. Content determines format; extensions are hints.\nUse dvsplit <command> --help for options."
 	if len(args) == 0 || (len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h")) {
 		_, err := fmt.Fprintln(out, usage)
 		return err
@@ -61,7 +62,7 @@ Options may precede or follow the filename. Use -- to end options.`
 		if options && strings.HasPrefix(arg, "--") {
 			name, value, hasValue := strings.Cut(arg, "=")
 			allowed := name == "--mode" || name == "--threshold" || name == "--json" || name == "--verbose" ||
-				name == "--output" || name == "--min-duration" || name == "--overwrite"
+				name == "--output" || name == "--min-duration" || name == "--overwrite" || name == "--cut"
 			if !allowed {
 				return fmt.Errorf("unknown %s option %q", command, arg)
 			}
@@ -91,6 +92,11 @@ Options may precede or follow the filename. Use -- to end options.`
 				value = args[i]
 			}
 			switch name {
+			case "--cut":
+				if value != "gop" && value != "strict" {
+					return fmt.Errorf("invalid --cut %q: expected gop or strict", value)
+				}
+				split.Cut = value
 			case "--mode":
 				if value != "auto" && value != "datecode" && value != "timecode" {
 					return fmt.Errorf("invalid --mode %q: expected auto, datecode, or timecode", value)
@@ -117,12 +123,12 @@ Options may precede or follow the filename. Use -- to end options.`
 			continue
 		}
 		if arg == "" || path != "" {
-			return fmt.Errorf("expected one source file: dvsplit %s [options] <file.avi>", command)
+			return fmt.Errorf("expected one source file: dvsplit %s [options] <file>", command)
 		}
 		path = arg
 	}
 	if path == "" {
-		return fmt.Errorf("expected one source file: dvsplit %s [options] <file.avi>", command)
+		return fmt.Errorf("expected one source file: dvsplit %s [options] <file>", command)
 	}
 	if command == "scan" {
 		result, err := app.Scan(ctx, path, split)
@@ -171,18 +177,32 @@ Options may precede or follow the filename. Use -- to end options.`
 
 func writeInspection(out io.Writer, a media.Summary) error {
 	f := a.Format
-	audio := "None (embedded in DV)"
-	if len(a.AudioStreams) != 0 {
-		ids := make([]string, 0, len(a.AudioStreams))
-		for _, id := range a.AudioStreams {
-			ids = append(ids, fmt.Sprintf("%02d", id))
+	var err error
+	if a.Transport != nil {
+		t := a.Transport
+		_, err = fmt.Fprintf(out, "File: %s\nContainer: MPEG-TS (%d-byte packets)\nCodec: %s\nProgram: %d\nPCR PID: 0x%04x\nVideo PID: 0x%04x\nResolution: %dx%d\nFrame Rate: %d/%d\nVideo Frames: %d\nAUX recognized: %t\nMetadata mapping: %s\n", a.Source, t.PacketSize, f.Codec, t.ProgramNumber, t.PCRPID, t.VideoPID, f.Width, f.Height, f.FPSNum, f.FPSDen, f.Frames, t.AUXRecognized, t.MetadataMapping)
+		if err != nil {
+			return err
 		}
-		audio = strings.Join(ids, ", ")
+		for _, stream := range t.Streams {
+			if _, err = fmt.Fprintf(out, "  PID 0x%04x: %s (type 0x%02x)\n", stream.PID, stream.Codec, stream.Type); err != nil {
+				return err
+			}
+		}
+	} else {
+		audio := "None (embedded in DV)"
+		if len(a.AudioStreams) != 0 {
+			ids := make([]string, 0, len(a.AudioStreams))
+			for _, id := range a.AudioStreams {
+				ids = append(ids, fmt.Sprintf("%02d", id))
+			}
+			audio = strings.Join(ids, ", ")
+		}
+		_, err = fmt.Fprintf(out, "File: %s\nContainer: %s\nVideo Stream: %02d\nFourCC: %s\nAVI Type: Type-%d\nAudio Streams: %s\nSystem: %s\nResolution: %dx%d\nFrame Rate: %d/%d\nTimebase: %d/%d\nVideo Frames: %d\nDV Frame Size: %d\nAVI Index: %s\nRecording Year Window: %d-%d\n",
+			a.Source, f.Container, a.VideoStream, f.Codec, f.DVType, audio,
+			a.Profile.System, a.Profile.Width, a.Profile.Height, a.Profile.Rate, a.Profile.Scale,
+			a.Profile.Scale, a.Profile.Rate, f.Frames, a.Profile.FrameSize, a.IndexDescription, a.YearStart, a.YearStart+99)
 	}
-	_, err := fmt.Fprintf(out, "File: %s\nContainer: %s\nVideo Stream: %02d\nFourCC: %s\nAVI Type: Type-%d\nAudio Streams: %s\nSystem: %s\nResolution: %dx%d\nFrame Rate: %d/%d\nTimebase: %d/%d\nVideo Frames: %d\nDV Frame Size: %d\nAVI Index: %s\nRecording Year Window: %d-%d\n",
-		a.Source, f.Container, a.VideoStream, f.Codec, f.DVType, audio,
-		a.Profile.System, a.Profile.Width, a.Profile.Height, a.Profile.Rate, a.Profile.Scale,
-		a.Profile.Scale, a.Profile.Rate, f.Frames, a.Profile.FrameSize, a.IndexDescription, a.YearStart, a.YearStart+99)
 	if err != nil {
 		return err
 	}
@@ -196,7 +216,7 @@ func writeInspection(out io.Writer, a media.Summary) error {
 			name, s.Valid, f.Frames, first, formatCount(s.Missing), formatCount(s.Invalid), formatCount(s.Conflict), formatCount(s.AudioFallback)); err != nil {
 			return err
 		}
-		if field != media.TimecodeField {
+		if field != media.TimecodeField && a.Transport == nil {
 			if _, err := fmt.Fprintf(out, "  Subcode disagreement: %s; Subcode fallback: %s\n", formatCount(s.SubcodeDisagreement), formatCount(s.SubcodeFallback)); err != nil {
 				return err
 			}
@@ -227,7 +247,7 @@ func writeScan(ctx context.Context, out io.Writer, result app.SplitResult, optio
 		return encoder.Encode(result)
 	}
 	a, f := result.Inspection, result.Format
-	if verbose {
+	if verbose || a.Transport != nil {
 		if err := writeInspection(out, *a); err != nil {
 			return err
 		}
@@ -297,6 +317,9 @@ func writeSplitResult(out io.Writer, result app.SplitResult, profile media.Profi
 			s.EndFrame-s.StartFrame, frameDuration(s.EndFrame-s.StartFrame, profile), s.Status, s.Verified)
 		if verbose {
 			row += "\t" + tc + "\t" + s.Reason
+			if s.Cut != nil {
+				row += fmt.Sprintf("; %s cut, detected [%d,%d), start adjustment %+d frames, audio adjustment %v (90 kHz ticks)", s.Cut.Policy, s.Cut.DetectedStart, s.Cut.DetectedEnd, s.Cut.Adjustment, s.Cut.AudioAdjustment)
+			}
 		}
 		if _, err := fmt.Fprintln(table, row); err != nil {
 			return err

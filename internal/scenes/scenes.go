@@ -66,7 +66,7 @@ func New(profile media.Profile, options Options) (*Detector, error) {
 	if options.Mode != "auto" && options.Mode != "datecode" && options.Mode != "timecode" {
 		return nil, fmt.Errorf("invalid detection mode %q", options.Mode)
 	}
-	if options.Threshold < 0 || profile.Rate == 0 || profile.Scale == 0 || (profile.System != "PAL" && profile.System != "NTSC") {
+	if options.Threshold < 0 || profile.Rate == 0 || profile.Scale == 0 {
 		return nil, fmt.Errorf("invalid detection timing")
 	}
 	return &Detector{options: options, profile: profile}, nil

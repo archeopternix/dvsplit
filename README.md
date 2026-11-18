@@ -1,8 +1,8 @@
 # dvsplit
 
-dvsplit inspects DV25 AVI recordings and splits them into scenes without
-re-encoding. It is intended for archiving digitized MiniDV and DV tapes: video,
-audio, and embedded DV metadata are preserved, and the source file stays untouched.
+dvsplit inspects DV25 AVI and supported HDV MPEG transport recordings and splits
+them into scenes without re-encoding. Video, audio, and supported camera metadata
+are preserved, and the source file stays untouched.
 
 ## Background
 
@@ -26,8 +26,9 @@ go build -o dvsplit.exe ./cmd/dvsplit
 
 Move the executable to a directory on your `PATH`, or invoke it by its path.
 dvsplit uses the pinned pure-Go [gompeg](https://github.com/archeopternix/gompeg)
-`avi`/`dv` packages for container and DV structure handling; those packages use
-only the Go standard library. No CGO, FFmpeg, or other runtime tools are required.
+`avi`/`dv`, `mpegts`, `mpeg2`, and `mp2` packages for media inspection. The pinned
+pure-Go `go-astits/v3` dependency supplies transport packet handling and passthrough.
+No CGO, FFmpeg, or other runtime tools are required.
 Windows is the primary platform; the Go implementation is portable
 to Linux and macOS. On those systems, build with `go build -o dvsplit ./cmd/dvsplit`.
 
@@ -46,11 +47,45 @@ Running a built executable requires no network access.
 ```
 
 `scan` reports format and metadata availability, detects scenes, merges short
-scenes, and lists planned output filenames and exact frame intervals. `--verbose`
+scenes, and lists planned output filenames and export frame intervals. `--verbose`
 adds stream/index details, metadata diagnostics, start timecodes, and boundary
 reasons. It also checks export feasibility, destination conflicts, and source
 aliases. It creates no files or directories and does not hash outputs or establish
 filesystem write permissions.
+
+### HDV MPEG files
+
+```powershell
+.\dvsplit.exe scan "D:\HDV\Tape001.m2t" --verbose
+.\dvsplit.exe split "D:\HDV\Tape001.mpeg" --output "D:\HDV\Scenes" --cut gop
+```
+
+File content determines the reader. Extensions such as `.avi`, `.m2t`, `.ts`,
+`.mts`, `.m2ts`, `.mpg`, and `.mpeg` are hints, compared case-insensitively.
+Renamed files and files without extensions work when their content is supported;
+a conflicting recognized extension produces a warning. MPEG Program Streams and
+raw elementary video are detected and rejected explicitly. `.mpg`/`.mpeg` inputs
+are supported when they contain a transport stream.
+
+HDV outputs use `.m2t`. Supported Sony AUX recording dates/times can identify
+scene candidates at GOP precision. Tape timecode labels are reported but their
+exact frame association is not established, so they do not drive HDV timecode
+detection. Without recognized recording metadata, the preview contains one scene
+when export is feasible. GOP header timecode is never substituted for camera data.
+
+`--cut gop` selects independent GOPs that also begin complete video PES units.
+Boundaries can move forward or merge when no separate safe cut exists. JSON
+`cut` details and verbose scene rows report detected bounds, actual frame bounds,
+start adjustments, metadata precision, and audio offsets in 90 kHz ticks.
+`--cut strict` requires exact safe cuts and rejects inferred camera cuts whose
+AUX association is only known at GOP precision. Passing `--cut` for AVI is an error.
+
+Each audio cut must also begin a complete MP2 frame at a PES boundary within one
+MP2 frame of the video cut. All selected PES payloads and their timestamp labels
+are verified independently after writing; original program/stream descriptors
+and private PES are retained. Continuity counters are regenerated, tables and a
+source PCR anchor are provided at the output start, and timestamps are preserved.
+No sequence-end codes or media payloads are synthesized to make a cut succeed.
 
 ### Split
 
@@ -88,6 +123,7 @@ Both commands accept the same options:
 | `--threshold <duration>` | `2s` | Datecode drift tolerance, plus a one-second precision allowance |
 | `--min-duration <duration>` | `1s` | Merge short scenes without dropping frames; `0s` retains every detected scene |
 | `--overwrite` | Disabled | Permit replacement of existing regular output files |
+| `--cut gop\|strict` | `gop` for HDV | Choose independent GOP cuts or require exact safe cuts; HDV only |
 | `--json` | Disabled | Emit structured results on stdout |
 | `--verbose` | Disabled | Show detailed inspection, frame bounds, and progress |
 
@@ -141,6 +177,14 @@ streaming writer does not provide a precomputed output-byte estimate.
 - PAL: 720x576 at 25 fps; NTSC: 720x480 at 30000/1001 fps.
 - Classic AVI and OpenDML, including files larger than 4 GiB.
 - Separate Type-2 audio must be PCM or extensible PCM with consistent timing.
+- HDV: a stable single-program 188-byte MPEG-TS with one supported MPEG-2 video
+  stream, optional MPEG-1 Layer II audio, and private PES. Source endpoints must
+  establish independent video start and a complete final GOP boundary.
+- 192/204-byte transport variants are identified but not exported. Cuts inside
+  PES units, ambiguous frame ordering, repeated-field timing, unverified video
+  tails, undeclared PIDs, and changing transport programs fail explicitly.
+- HDV retains bounded metadata indexes (at most 1,048,576 PES/clock records and
+  1,048,576 GOP records); compressed media is streamed. Capacity limits fail.
 - Unsupported codecs, ambiguous layouts, malformed media, and unsafe audio timing
   produce errors. dvsplit does not capture tapes, transcode, or repair recordings.
 - gompeg bounds streams to 32, retained headers/metadata to 4 MiB, and RIFF/movi
@@ -153,6 +197,8 @@ The gompeg integration's manual verification and remaining gaps are recorded in
 the [implementation plan](docs/implement_gompeg_plan.md). Earlier validation used
 PAL Type-2 capture media and synthetic cases; those results do not establish
 interoperability for every format after changing the container implementation.
+HDV manual checks and remaining native-capture/playback gaps are documented in
+the [HDV specification](docs/dvsplit_hdv_codex_spec.md).
 
 Implementation details are documented in the Go packages
 [`internal/media`](internal/media/api.go), [`internal/scenes`](internal/scenes/scenes.go),

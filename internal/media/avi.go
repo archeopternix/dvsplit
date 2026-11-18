@@ -21,6 +21,7 @@ type Source struct {
 	summary    Summary
 	packets    []packetRef
 	retain     bool
+	transport  *transportSource
 }
 
 type packetRef struct {

@@ -65,7 +65,11 @@ func openScan(ctx context.Context, path string, options ScanOptions) (*media.Sou
 		summary.Warnings = append(summary.Warnings, "no complete recording date/time; datecode detection unavailable")
 	}
 	if options.Mode != "datecode" && result.TimecodeFrames == 0 {
-		summary.Warnings = append(summary.Warnings, "no valid SMPTE timecode; timecode detection unavailable")
+		warning := "no valid SMPTE timecode; timecode detection unavailable"
+		if summary.Transport != nil {
+			warning = "no frame-aligned tape timecode; HDV timecode detection unavailable"
+		}
+		summary.Warnings = append(summary.Warnings, warning)
 	}
 	return a, summary, result.Scenes, nil
 }

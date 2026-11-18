@@ -17,12 +17,14 @@ import (
 	"github.com/archeopternix/gompeg/avi"
 )
 
-// OutputPlan retains selected packet references, not an AVI serialization plan.
+// OutputPlan retains selected source intervals rather than serialized media.
 // Its source must remain open and unchanged until Export completes.
 type OutputPlan struct {
-	source  *Source
-	packets []packetRef
-	lengths []int64
+	source    *Source
+	packets   []packetRef
+	lengths   []int64
+	transport *transportPlan
+	Cut       *CutInfo
 }
 
 // NewWriter only seeks while validating configuration. This empty memory-backed
@@ -38,6 +40,9 @@ func (preflightOutput) Write([]byte) (int, error) {
 func (a *Source) Plan(start, end int64) (*OutputPlan, error) {
 	if !a.retain {
 		return nil, fmt.Errorf("writer requires retained packet references")
+	}
+	if a.transport != nil {
+		return a.planTransport(start, end)
 	}
 	if start < 0 || end <= start || end > a.inspection.Frames {
 		return nil, fmt.Errorf("invalid output frame interval [%d, %d)", start, end)
@@ -89,6 +94,9 @@ func (a *Source) Plan(start, end int64) (*OutputPlan, error) {
 }
 
 func (p *OutputPlan) write(ctx context.Context, f *os.File) ([][]byte, int64, error) {
+	if p.transport != nil {
+		return p.writeTransport(ctx, f)
+	}
 	w, err := avi.NewWriter(ctx, f, avi.WriterConfig{Header: p.source.header})
 	if err != nil {
 		return nil, 0, err
@@ -122,6 +130,9 @@ func (p *OutputPlan) write(ctx context.Context, f *os.File) ([][]byte, int64, er
 }
 
 func (p *OutputPlan) verify(ctx context.Context, f *os.File, digests [][]byte, size int64) error {
+	if p.transport != nil {
+		return p.verifyTransport(ctx, f, digests, size)
+	}
 	info, err := f.Stat()
 	if err != nil {
 		return err
@@ -283,7 +294,7 @@ func (p *OutputPlan) Export(ctx context.Context, destination string, overwrite b
 		return err
 	}
 	if err := f.Sync(); err != nil {
-		return fmt.Errorf("flush AVI: %w", err)
+		return fmt.Errorf("flush output: %w", err)
 	}
 	if err := f.Close(); err != nil {
 		return err
