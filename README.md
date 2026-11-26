@@ -18,26 +18,50 @@ not create a scene; without usable metadata, the entire source becomes one scene
 ## Installation
 
 Install [Go](https://go.dev/dl/) 1.27 or newer, then run the Windows build script
-from the repository root. It creates `dvsplit.exe` with debug information and the
-symbol table stripped.
+from the repository root. It builds the CLI and desktop GUI with CGO disabled.
 
 ```powershell
 .\build.cmd
 .\dvsplit.exe --help
+.\dvsplit-gui.exe
 ```
 
-Move the executable to a directory on your `PATH`, or invoke it by its path.
+The script accepts an optional CLI output path followed by an optional GUI output
+path. Move either executable to a directory on your `PATH`, or invoke it by its
+path.
 dvsplit uses the pinned pure-Go [gompeg](https://github.com/archeopternix/gompeg)
 `avi`/`dv`, `mpegts`, `mpeg2`, and `mp2` packages for media inspection. The pinned
 pure-Go `go-astits/v3` dependency supplies transport packet handling and passthrough.
 No CGO, FFmpeg, or other runtime tools are required.
-Windows is the primary platform; the Go implementation is portable
-to Linux and macOS. On those systems, build with `go build -o dvsplit ./cmd/dvsplit`.
+The Windows GUI uses GoGPU with Vulkan by default. It needs a Vulkan-capable
+graphics driver and runs without a separate GoGPU runtime. The desktop app was
+verified on Windows amd64. Direct3D 12 rendering remains unverified. See the
+[GoGPU validation report](docs/dvsplit_gui_phase1.md).
+
+On Linux and macOS, build the CLI with `go build -o dvsplit ./cmd/dvsplit`.
 
 For development, use `go run ./cmd/dvsplit <command> [options]`.
 If gompeg requires repository authentication, configure Git access and set
 `GOPRIVATE=github.com/archeopternix/gompeg` before fetching dependencies.
 Running a built executable requires no network access.
+
+## Desktop GUI
+
+1. Drop one local DV or HDV recording into the window or choose it with **Browse**.
+2. Choose or edit the output directory and filename pattern. The initial output
+   directory is the source directory. The displayed example uses the extension
+   suggested by the source name until a scan determines the actual format.
+3. Choose **Simulation** to scan and preflight, or **Split files** to export and
+   verify the scenes. You can split directly. **Cancel** stops the run and keeps
+   scenes that finished verification.
+
+Simulation writes a run log and leaves the media and export directory untouched.
+The GUI rejects existing destinations. Each run writes a UTF-8 log to the
+selected output directory if it already exists and is writable. The fallback is
+`dvsplit/logs` under your user configuration directory, typically
+`%APPDATA%\dvsplit\logs` on Windows. Open the full log to view, scroll, or copy
+it. For large logs, **Earlier** and **Later** let you browse the entire file.
+See the [manual validation results](docs/dvsplit_gui_validation.md).
 
 ## Usage
 
@@ -122,6 +146,7 @@ Both commands accept the same options:
 | Option | Default | Purpose |
 |---|---|---|
 | `--output <directory>` | Source directory | Set the planned/export destination |
+| `--pattern <pattern>` | `<name>_000` | Set the output filename stem |
 | `--mode auto\|datecode\|timecode` | `auto` | Select metadata signals for scene detection |
 | `--threshold <duration>` | `2s` | Datecode drift tolerance, plus a one-second precision allowance |
 | `--min-duration <duration>` | `1s` | Merge short scenes without dropping frames; `0s` retains every detected scene |
@@ -134,7 +159,35 @@ Durations use Go notation, such as `500ms`, `2s`, or `1m`; they must be nonnegat
 Options may precede or follow the source filename. Use `--` to end options before
 a filename beginning with `--`.
 
-Detection modes:
+### Filename patterns
+
+The desktop default is `<name>_0000` and the CLI default is `<name>_000`. The
+exporter appends `.avi` or `.m2t` according to the detected format.
+
+| Token | Expansion |
+|---|---|
+| `<name>` | Source basename without its final extension |
+| `0`, `00`, `0000`, etc. | One-based scene number, padded to the number of zeros |
+| `yyyy`, `yy`, `MM`, `dd` | Recording year, two-digit year, month, and day |
+| `hh`, `mm`, `ss` | Recording hour (24-hour), minute, and second |
+| `sss` | `000` padding for timestamps recorded to the second |
+
+Tokens are case-sensitive. Quote literal text with single quotes and use two
+single quotes for a literal apostrophe. Unavailable recording time expands to
+`unknown` for date and time tokens, including `sss`. The millisecond padding
+carries no measured subsecond precision.
+
+Patterns describe a basename. Windows-invalid characters such as colons are
+replaced with hyphens. Preflight rejects path separators, reserved device names,
+and filename collisions. Add a scene number token when date-based names can
+repeat.
+
+```powershell
+.\dvsplit.exe scan "D:\DV\Tape001.avi" --pattern '<name>_0000' --json
+.\dvsplit.exe split "D:\DV\Tape001.avi" --pattern 'yyyy-MM-dd_hh-mm-ss_0000'
+```
+
+### Detection modes
 
 - `auto` uses both recording date/time and SMPTE timecode discontinuities.
 - `datecode` uses complete recording date/time. Drift must exceed
