@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
 
 	"dvsplit/internal/media"
 	"dvsplit/internal/scenes"
@@ -16,10 +18,11 @@ import (
 // SplitOptions controls lossless exports and destination handling.
 type SplitOptions struct {
 	ScanOptions
-	Output      string
-	MinDuration time.Duration
-	Overwrite   bool
-	Cut         string
+	Output          string
+	MinDuration     time.Duration
+	Overwrite       bool
+	Cut             string
+	FilenamePattern *string
 }
 
 // SplitScene reports the publication state of one interval.
@@ -101,6 +104,14 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 	if options.Output == "" {
 		options.Output = filepath.Dir(source)
 	}
+	var pattern []filenamePart
+	if options.FilenamePattern != nil {
+		var err error
+		pattern, err = parseFilenamePattern(*options.FilenamePattern)
+		if err != nil {
+			return nil, err
+		}
+	}
 	a, summary, detected, err := openScan(ctx, source, options.ScanOptions)
 	if err != nil {
 		return nil, err
@@ -158,11 +169,46 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 		result.Inspection = &summary
 	}
 	plans := make([]*media.OutputPlan, len(intervals))
+	if options.FilenamePattern != nil {
+		names := make(map[string]int, len(intervals))
+		missingDate := false
+		for i, s := range intervals {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			name, original, missing, err := renderFilename(pattern, source, extension, i+1, s.Recorded)
+			if err != nil {
+				return nil, fmt.Errorf("scene %d filename: %w", i+1, err)
+			}
+			key := strings.ToUpper(name)
+			if previous, found := names[key]; found {
+				return nil, fmt.Errorf("duplicate output filenames for scenes %d (%q) and %d (%q)", previous+1,
+					filepath.Base(result.Scenes[previous].OutputFile), i+1, name)
+			}
+			names[key] = i
+			target := filepath.Join(directory, name)
+			if runtime.GOOS == "windows" && len(utf16.Encode([]rune(target))) >= 32767 {
+				return nil, fmt.Errorf("scene %d destination path is too long: %s", i+1, target)
+			}
+			result.Scenes[i].OutputFile = target
+			if name != original+extension {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("scene %d filename normalized from %q to %q", i+1, original+extension, name))
+			}
+			missingDate = missingDate || missing
+		}
+		if missingDate {
+			result.Warnings = append(result.Warnings, "unavailable recording date/time replaced with unknown in output filenames")
+		}
+		summary.Warnings = result.Warnings
+	}
 	for i, s := range intervals {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		target := filepath.Join(directory, sceneFilename(source, s.Index, extension))
+		target := result.Scenes[i].OutputFile
+		if options.FilenamePattern == nil {
+			target = filepath.Join(directory, sceneFilename(source, s.Index, extension))
+		}
 		if err := a.CheckDestination(target, options.Overwrite); err != nil {
 			return nil, err
 		}

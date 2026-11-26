@@ -19,6 +19,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	const optionsUsage = `
 
 --output <directory>         Destination (default source directory)
+--pattern <pattern>          Output filename stem (default <name>_000)
 --mode auto|datecode|timecode Detection mode (default auto)
 --threshold <duration>       Datecode tolerance after 1s allowance (default 2s)
 --min-duration <duration>    Merge short scenes without discarding frames (default 1s)
@@ -62,7 +63,7 @@ Options may precede or follow the filename. Use -- to end options.`
 		if options && strings.HasPrefix(arg, "--") {
 			name, value, hasValue := strings.Cut(arg, "=")
 			allowed := name == "--mode" || name == "--threshold" || name == "--json" || name == "--verbose" ||
-				name == "--output" || name == "--min-duration" || name == "--overwrite" || name == "--cut"
+				name == "--output" || name == "--pattern" || name == "--min-duration" || name == "--overwrite" || name == "--cut"
 			if !allowed {
 				return fmt.Errorf("unknown %s option %q", command, arg)
 			}
@@ -113,6 +114,8 @@ Options may precede or follow the filename. Use -- to end options.`
 					return fmt.Errorf("--output requires a directory")
 				}
 				split.Output = value
+			case "--pattern":
+				split.FilenamePattern = &value
 			case "--min-duration":
 				var err error
 				split.MinDuration, err = time.ParseDuration(value)
