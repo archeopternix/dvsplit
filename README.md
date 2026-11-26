@@ -35,8 +35,8 @@ pure-Go `go-astits/v3` dependency supplies transport packet handling and passthr
 No CGO, FFmpeg, or other runtime tools are required.
 The Windows GUI uses GoGPU with Vulkan by default. It needs a Vulkan-capable
 graphics driver and runs without a separate GoGPU runtime. The desktop app was
-verified on Windows amd64. Direct3D 12 rendering remains unverified. See the
-[GoGPU validation report](docs/dvsplit_gui_phase1.md).
+verified on Windows amd64. The desktop package documentation is available with
+`go doc ./internal/gui`.
 
 On Linux and macOS, build the CLI with `go build -o dvsplit ./cmd/dvsplit`.
 
@@ -61,7 +61,6 @@ selected output directory if it already exists and is writable. The fallback is
 `dvsplit/logs` under your user configuration directory, typically
 `%APPDATA%\dvsplit\logs` on Windows. Open the full log to view, scroll, or copy
 it. For large logs, **Earlier** and **Later** let you browse the entire file.
-See the [manual validation results](docs/dvsplit_gui_validation.md).
 
 ## Usage
 

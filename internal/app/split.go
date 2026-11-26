@@ -19,10 +19,11 @@ import (
 // SplitOptions controls lossless exports and destination handling.
 type SplitOptions struct {
 	ScanOptions
-	Output          string
-	MinDuration     time.Duration
-	Overwrite       bool
-	Cut             string
+	Output      string
+	MinDuration time.Duration
+	Overwrite   bool
+	Cut         string
+	// FilenamePattern is the output stem pattern. Nil keeps the CLI's default naming.
 	FilenamePattern *string
 	Logger          *slog.Logger
 }
@@ -46,6 +47,8 @@ type SplitResult struct {
 	Error      *string        `json:"error"`
 	Detected   int            `json:"-"`
 	Inspection *media.Summary `json:"inspection,omitempty"`
+	// PreflightIssues contains per-destination and per-scene problems found by Simulate.
+	PreflightIssues []error `json:"-"`
 }
 
 // Progress is emitted after planning and before and after each export.
@@ -94,12 +97,26 @@ func checkOutputDirectory(directory string) error {
 	}
 }
 
-// Split preflights every destination before exporting; export failures return a partial result.
-func Split(ctx context.Context, source string, options SplitOptions, progress func(Progress) error) (*SplitResult, error) {
-	return split(ctx, source, options, progress, false)
+func destinationPathTooLong(path string) bool {
+	return runtime.GOOS == "windows" && len(utf16.Encode([]rune(path))) >= 32767
 }
 
-func split(ctx context.Context, source string, options SplitOptions, progress func(Progress) error, preview bool) (*SplitResult, error) {
+// Split preflights every destination before exporting. Export failures return a partial result.
+func Split(ctx context.Context, source string, options SplitOptions, progress func(Progress) error) (*SplitResult, error) {
+	return split(ctx, source, options, progress, exportOperation)
+}
+
+type operation uint8
+
+const (
+	scanOperation operation = iota
+	simulationOperation
+	exportOperation
+)
+
+func split(ctx context.Context, source string, options SplitOptions, progress func(Progress) error, mode operation) (*SplitResult, error) {
+	preview := mode != exportOperation
+	collectIssues := mode == simulationOperation
 	if options.MinDuration < 0 || (options.Cut != "" && options.Cut != "gop" && options.Cut != "strict") {
 		return nil, fmt.Errorf("invalid split options")
 	}
@@ -134,8 +151,9 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 	if err != nil {
 		return nil, fmt.Errorf("resolve output directory: %w", err)
 	}
-	if err := checkOutputDirectory(directory); err != nil {
-		return nil, err
+	directoryErr := checkOutputDirectory(directory)
+	if directoryErr != nil && !collectIssues {
+		return nil, directoryErr
 	}
 	intervals := scenes.MergeShort(detected, options.MinDuration, summary.Profile)
 	cutDetails := []media.CutInfo{}
@@ -182,7 +200,17 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 	if preview {
 		result.Inspection = &summary
 	}
-	plans := make([]*media.OutputPlan, len(intervals))
+	preflightIssue := func(issue error) {
+		result.PreflightIssues = append(result.PreflightIssues, issue)
+		logger.Error("Preflight issue", "error", issue)
+	}
+	if directoryErr != nil {
+		preflightIssue(directoryErr)
+	}
+	var plans []*media.OutputPlan
+	if !preview {
+		plans = make([]*media.OutputPlan, len(intervals))
+	}
 	logger.Info("Preflighting output filenames", "export_scenes", len(intervals))
 	if options.FilenamePattern != nil {
 		names := make(map[string]int, len(intervals))
@@ -193,7 +221,12 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 			}
 			name, original, missing, err := renderFilename(pattern, source, extension, i+1, s.Recorded)
 			if err != nil {
-				return nil, fmt.Errorf("scene %d filename: %w", i+1, err)
+				issue := fmt.Errorf("scene %d filename: %w", i+1, err)
+				if !collectIssues {
+					return nil, issue
+				}
+				preflightIssue(issue)
+				continue
 			}
 			if name != original+extension {
 				warning := fmt.Sprintf("scene %d filename normalized from %q to %q", i+1, original+extension, name)
@@ -208,15 +241,27 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 			}
 			key := strings.ToUpper(name)
 			if previous, found := names[key]; found {
-				return nil, fmt.Errorf("duplicate output filenames for scenes %d (%q) and %d (%q)", previous+1,
+				issue := fmt.Errorf("duplicate output filenames for scenes %d (%q) and %d (%q)", previous+1,
 					filepath.Base(result.Scenes[previous].OutputFile), i+1, name)
+				if !collectIssues {
+					return nil, issue
+				}
+				preflightIssue(issue)
+				result.Scenes[previous].Status = "blocked"
+				result.Scenes[i].Status = "blocked"
+			} else {
+				names[key] = i
 			}
-			names[key] = i
 			target := filepath.Join(directory, name)
-			if runtime.GOOS == "windows" && len(utf16.Encode([]rune(target))) >= 32767 {
-				return nil, fmt.Errorf("scene %d destination path is too long: %s", i+1, target)
-			}
 			result.Scenes[i].OutputFile = target
+			if destinationPathTooLong(target) {
+				issue := fmt.Errorf("scene %d destination path is too long: %s", i+1, target)
+				if !collectIssues {
+					return nil, issue
+				}
+				preflightIssue(issue)
+				result.Scenes[i].Status = "blocked"
+			}
 		}
 		summary.Warnings = result.Warnings
 	}
@@ -224,10 +269,16 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		target := result.Scenes[i].OutputFile
+		scene := &result.Scenes[i]
+		scene.Scene = s
+		target := scene.OutputFile
 		if options.FilenamePattern == nil {
 			target = filepath.Join(directory, sceneFilename(source, s.Index, extension))
+		} else if target == "" {
+			scene.Status = "blocked"
+			continue
 		}
+		scene.OutputFile = target
 		if logger.Enabled(ctx, slog.LevelInfo) {
 			attrs := []any{"scene", s.Index, "start_frame", s.StartFrame, "end_frame_exclusive", s.EndFrame, "file", target}
 			if s.Recorded != nil {
@@ -238,14 +289,30 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 			}
 			logger.Info("Planned scene", attrs...)
 		}
-		if err := a.CheckDestination(target, options.Overwrite); err != nil {
-			return nil, err
+		if directoryErr != nil {
+			scene.Status = "blocked"
+		} else if scene.Status != "blocked" || !destinationPathTooLong(target) {
+			if err := a.CheckDestination(target, options.Overwrite); err != nil {
+				if !collectIssues {
+					return nil, err
+				}
+				preflightIssue(fmt.Errorf("scene %d destination: %w", s.Index, err))
+				scene.Status = "blocked"
+			}
 		}
 		plan, err := a.Plan(s.StartFrame, s.EndFrame)
 		if err != nil {
-			return nil, fmt.Errorf("plan scene %d: %w", s.Index, err)
+			issue := fmt.Errorf("plan scene %d: %w", s.Index, err)
+			if !collectIssues || ctx.Err() != nil {
+				return nil, issue
+			}
+			preflightIssue(issue)
+			scene.Status = "blocked"
+			continue
 		}
-		plans[i] = plan
+		if !preview {
+			plans[i] = plan
+		}
 		if plan.Cut != nil {
 			d := cutDetails[i]
 			plan.Cut.Policy = d.Policy
@@ -258,11 +325,16 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 					"independent", plan.Cut.Independent, "audio_adjustment_90k", plan.Cut.AudioAdjustment)
 			}
 		}
-		status := "not_started"
-		if preview {
-			status = "planned"
+		scene.Cut = plan.Cut
+		if scene.Status != "blocked" {
+			scene.Status = "not_started"
+			if preview {
+				scene.Status = "planned"
+			}
 		}
-		result.Scenes[i] = SplitScene{Scene: s, OutputFile: target, Status: status, Cut: plan.Cut}
+	}
+	if collectIssues && len(result.PreflightIssues) > 0 {
+		return &result, nil
 	}
 	notify := func(stage string, scene SplitScene) error {
 		if progress == nil {

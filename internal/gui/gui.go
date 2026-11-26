@@ -39,11 +39,11 @@ type window struct {
 	theme *material3.Theme
 
 	source      string
-	sourceLabel state.Signal[string]
+	sourceLabel *scrollLine
 	output      state.Signal[string]
 	pattern     state.Signal[string]
 	example     state.Signal[string]
-	status      state.Signal[string]
+	status      *scrollLine
 	outputField *textfield.Widget
 	running     state.Signal[bool]
 	fraction    state.Signal[float64]
@@ -77,11 +77,11 @@ func Run() error {
 	theme := material3.New(widget.Hex(0x205D77))
 	w := &window{
 		gpu: gpu, theme: theme,
-		sourceLabel: state.NewSignal("No source selected"),
+		sourceLabel: newScrollLine("No source selected"),
 		output:      state.NewSignal(""),
 		pattern:     state.NewSignal(defaultPattern),
 		example:     state.NewSignal(""),
-		status:      state.NewSignal(""),
+		status:      newScrollLine(""),
 		running:     state.NewSignal(false),
 		fraction:    state.NewSignal(0.0),
 		logPath:     state.NewSignal(""),
@@ -137,13 +137,13 @@ func (w *window) mainView() widget.Widget {
 	drop := primitives.HBox(
 		primitives.Expanded(primitives.Box(
 			primitives.Text("Drop a DV or HDV recording here").Bold().FontSize(17),
-			textLine(w.sourceLabel, 13),
+			w.sourceLabel.view(),
 		).Gap(4)),
 		browse,
 	).Padding(14).Gap(12).CrossAlign(primitives.CrossAxisCenter).
 		Rounded(8).Background(widget.Hex(0xEDF4F8)).BorderStyle(1, widget.Hex(0xCCDDE7))
 
-	noStart := state.NewComputed(func() bool { return w.source == "" || w.running.Get() }, w.sourceLabel, w.running)
+	noStart := state.NewComputed(func() bool { return w.source == "" || w.running.Get() }, w.sourceLabel.value, w.running)
 	noCancel := state.NewComputed(func() bool { return !w.running.Get() }, w.running)
 	actions := primitives.HBox(
 		w.button("Simulation", button.Outlined, func() { w.start(true) }, button.DisabledReadonlySignal(noStart)),
@@ -177,7 +177,7 @@ func (w *window) mainView() widget.Widget {
 		pattern,
 		textLine(w.example, 13),
 		actions,
-		primitives.HBox(w.spinner, primitives.Expanded(textLine(w.status, 13))).Gap(6).
+		primitives.HBox(w.spinner, primitives.Expanded(w.status.view())).Gap(6).
 			CrossAlign(primitives.CrossAxisCenter),
 		progressbar.New(progressbar.ValueSignal(w.fraction), progressbar.Height(4)),
 		primitives.Expanded(logArea),
@@ -280,6 +280,8 @@ func (w *window) selectSource(paths []string) {
 
 func (w *window) settingsChanged() {
 	w.status.Set("")
+	w.fraction.Set(0)
+	w.latest.result = nil
 	if w.source == "" {
 		return
 	}
@@ -333,7 +335,6 @@ func (w *window) start(simulation bool) {
 	w.settingsChanged()
 	w.cancelling = false
 	w.running.Set(true)
-	w.fraction.Set(0)
 	w.logPath.Set("")
 	for _, line := range w.excerpt {
 		line.Set("")
@@ -395,12 +396,21 @@ func (w *window) finishRun(latest runUpdate) {
 		w.status.Set(fmt.Sprintf("Run failed · %d verified · %s", latest.completed, latest.err))
 	default:
 		result := latest.result
-		if len(result.Scenes) > 0 {
-			w.example.Set("First planned file: " + filepath.Base(result.Scenes[0].OutputFile))
+		planned := 0
+		for _, scene := range result.Scenes {
+			if scene.OutputFile != "" {
+				if planned == 0 {
+					w.example.Set("First planned file: " + filepath.Base(scene.OutputFile))
+				}
+				planned++
+			}
 		}
-		status := fmt.Sprintf("%d detected · %d planned", result.Detected, len(result.Scenes))
+		status := fmt.Sprintf("%d detected · %d planned", result.Detected, planned)
 		if latest.total > 0 {
 			status = fmt.Sprintf("%d detected · %d verified", result.Detected, latest.completed)
+		}
+		if len(result.PreflightIssues) > 0 {
+			status += fmt.Sprintf(" · %d preflight issues in the log", len(result.PreflightIssues))
 		}
 		if len(result.Warnings) > 0 {
 			status += fmt.Sprintf(" · %d warnings in the log", len(result.Warnings))
@@ -408,7 +418,10 @@ func (w *window) finishRun(latest runUpdate) {
 		w.status.Set(status)
 	}
 	if w.quitAfter {
-		w.gpu.Quit()
+		w.quitAfter = false
+		if latest.err == nil || latest.cancelled {
+			w.gpu.Quit()
+		}
 	}
 }
 

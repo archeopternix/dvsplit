@@ -103,7 +103,7 @@ func run(ctx context.Context, settings runSettings, updates *runUpdates) {
 				Output:      settings.output, MinDuration: time.Second, FilenamePattern: &settings.pattern, Logger: logger,
 			}
 			if settings.simulation {
-				result, err = app.Scan(ctx, settings.source, options)
+				result, err = app.Simulate(ctx, settings.source, options)
 			} else {
 				result, err = app.Split(ctx, settings.source, options, func(p app.Progress) error {
 					updates.publish(func(u *runUpdate) {
@@ -117,12 +117,16 @@ func run(ctx context.Context, settings runSettings, updates *runUpdates) {
 			}
 		}
 		elapsed := time.Since(started).Round(time.Millisecond)
+		cancelled = onlyCancellation(err)
 		switch {
 		case output.err != nil:
-		case errors.Is(err, context.Canceled):
+		case cancelled:
 			logger.Info("Run cancelled", "elapsed", elapsed)
 		case err != nil:
 			logger.Error("Run failed", "elapsed", elapsed, "error", err)
+		case len(result.PreflightIssues) > 0:
+			logger.Warn("Simulation found preflight issues", "elapsed", elapsed, "scenes", len(result.Scenes),
+				"issues", len(result.PreflightIssues), "warnings", len(result.Warnings))
 		default:
 			logger.Info("Run completed", "elapsed", elapsed, "scenes", len(result.Scenes), "warnings", len(result.Warnings))
 		}
@@ -131,13 +135,29 @@ func run(ctx context.Context, settings runSettings, updates *runUpdates) {
 		}
 		if output.err != nil {
 			err = errors.Join(fmt.Errorf("write run log: %w", output.err), err)
-		} else {
-			cancelled = errors.Is(err, context.Canceled)
+			cancelled = false
 		}
 	}
 	updates.publish(func(u *runUpdate) {
 		u.done, u.cancelled, u.result, u.err = true, cancelled, result, err
 	})
+}
+
+// Export can join a cancellation with an independent cleanup failure.
+func onlyCancellation(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		causes := joined.Unwrap()
+		for _, cause := range causes {
+			if !onlyCancellation(cause) {
+				return false
+			}
+		}
+		return len(causes) != 0
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return onlyCancellation(cause)
+	}
+	return errors.Is(err, context.Canceled)
 }
 
 func openRunLog(settings runSettings, started time.Time, mode string) (*os.File, error) {

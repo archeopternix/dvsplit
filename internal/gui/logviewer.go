@@ -81,16 +81,13 @@ func (w *window) openLog() {
 			}
 		}),
 	)
-	pathText := newLogText()
-	pathText.set([]string{path})
-	pathView := scrollview.New(pathText, scrollview.DirectionOpt(scrollview.Horizontal))
 	v.root = primitives.Box(
 		primitives.HBox(
 			primitives.Expanded(primitives.Text("Processing log").FontSize(19).Bold()),
 			w.button("Copy log", button.Outlined, v.copy),
 			w.button("Close", button.Filled, w.closeLog),
 		).Gap(8).CrossAlign(primitives.CrossAxisCenter),
-		primitives.Box(pathView).Height(26),
+		newScrollLine(path).view(),
 		primitives.Expanded(v.scroll),
 		primitives.HBox(
 			w.button("Earlier", button.Outlined, func() { v.load(v.page.start, true) }, button.DisabledSignal(v.previousOff)),
@@ -295,3 +292,35 @@ func (t *logText) Draw(_ widget.Context, canvas widget.Canvas) {
 
 func (*logText) Event(widget.Context, event.Event) bool { return false }
 func (*logText) Children() []widget.Widget              { return nil }
+
+type scrollLine struct {
+	value state.Signal[string]
+	x     state.Signal[float32]
+	text  *logText
+}
+
+func newScrollLine(value string) *scrollLine {
+	line := &scrollLine{
+		value: state.NewSignal(""), x: state.NewSignal(float32(0)), text: newLogText(),
+	}
+	line.Set(value)
+	return line
+}
+
+func (l *scrollLine) Set(value string) {
+	if value == l.value.Get() {
+		return
+	}
+	text := strings.ReplaceAll(value, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\n", " · ")
+	l.text.set([]string{text})
+	l.x.Set(0)
+	l.value.Set(value)
+}
+
+func (l *scrollLine) view() widget.Widget {
+	return primitives.Box(scrollview.New(l.text,
+		scrollview.DirectionOpt(scrollview.Horizontal),
+		scrollview.ScrollXSignal(l.x),
+	)).Height(24)
+}

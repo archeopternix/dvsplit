@@ -46,8 +46,11 @@ func parseFilenamePattern(pattern string) ([]filenamePart, error) {
 				pattern = pattern[len(token):]
 				continue
 			}
-			if pattern[0] == '<' || pattern[0] == '>' {
-				return nil, fmt.Errorf("unknown filename placeholder near %q; quote literal angle brackets", pattern)
+			if pattern[0] == '<' {
+				end := strings.IndexAny(pattern[1:], "<>'")
+				if end >= 0 && pattern[end+1] == '>' {
+					return nil, fmt.Errorf("unknown filename placeholder %q", pattern[:end+2])
+				}
 			}
 		}
 		literal.WriteByte(pattern[0])

@@ -1,3 +1,7 @@
+// Command dvsplit scans and splits DV AVI and HDV MPEG transport recordings.
+// Use scan to preview the export and split to write and verify scenes.
+// Both commands accept --pattern to format output stems. The CLI defaults to
+// <name>_000 and chooses the extension from the source format.
 package main
 
 import (
