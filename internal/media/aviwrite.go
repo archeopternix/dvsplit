@@ -27,14 +27,6 @@ type OutputPlan struct {
 	Cut       *CutInfo
 }
 
-// NewWriter only seeks while validating configuration. This empty memory-backed
-// destination rejects writes so scan can never accidentally serialize an output.
-type preflightOutput struct{ *bytes.Reader }
-
-func (preflightOutput) Write([]byte) (int, error) {
-	return 0, fmt.Errorf("preflight must not write output")
-}
-
 // Plan validates writer configuration and selects complete frames and PCM blocks
 // without creating files or serializing AVI headers, media, or indexes.
 func (a *Source) Plan(start, end int64) (*OutputPlan, error) {
@@ -47,7 +39,10 @@ func (a *Source) Plan(start, end int64) (*OutputPlan, error) {
 	if start < 0 || end <= start || end > a.inspection.Frames {
 		return nil, fmt.Errorf("invalid output frame interval [%d, %d)", start, end)
 	}
-	if _, err := avi.NewWriter(a.ctx, preflightOutput{bytes.NewReader(nil)}, avi.WriterConfig{Header: a.header}); err != nil {
+	if err := a.ctx.Err(); err != nil {
+		return nil, fmt.Errorf("output configuration: %w", err)
+	}
+	if err := avi.ValidateWriterConfig(avi.WriterConfig{Header: a.header}); err != nil {
 		return nil, fmt.Errorf("output configuration: %w", err)
 	}
 	p := &OutputPlan{source: a, lengths: make([]int64, len(a.header.Streams))}
