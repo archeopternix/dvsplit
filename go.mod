@@ -8,6 +8,8 @@ require (
 	github.com/gogpu/gogpu v0.54.1
 	github.com/gogpu/ui v0.1.55
 	github.com/k-danil/go-astits/v3 v3.1.3
+	golang.org/x/image v0.45.0
+	golang.org/x/sys v0.47.0
 )
 
 require (
@@ -17,7 +19,5 @@ require (
 	github.com/gogpu/gputypes v0.8.2 // indirect
 	github.com/gogpu/naga v0.21.4 // indirect
 	github.com/gogpu/wgpu v0.34.9 // indirect
-	golang.org/x/image v0.45.0 // indirect
-	golang.org/x/sys v0.47.0 // indirect
 	golang.org/x/text v0.41.0 // indirect
 )

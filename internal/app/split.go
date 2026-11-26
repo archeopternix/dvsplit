@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,6 +24,7 @@ type SplitOptions struct {
 	Overwrite       bool
 	Cut             string
 	FilenamePattern *string
+	Logger          *slog.Logger
 }
 
 // SplitScene reports the publication state of one interval.
@@ -112,11 +114,22 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 			return nil, err
 		}
 	}
+	logger := options.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	logger.Info("Scanning source metadata")
 	a, summary, detected, err := openScan(ctx, source, options.ScanOptions)
 	if err != nil {
 		return nil, err
 	}
 	defer a.Close()
+	logger.Info("Source scanned", "container", summary.Format.Container, "codec", summary.Format.Codec,
+		"frames", summary.Format.Frames, "fps_num", summary.Format.FPSNum, "fps_den", summary.Format.FPSDen,
+		"detected_scenes", len(detected))
+	for _, warning := range summary.Warnings {
+		logger.Warn(warning)
+	}
 	directory, err := filepath.Abs(options.Output)
 	if err != nil {
 		return nil, fmt.Errorf("resolve output directory: %w", err)
@@ -128,6 +141,7 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 	cutDetails := []media.CutInfo{}
 	extension := ".avi"
 	if summary.Transport != nil {
+		logger.Info("HDV metadata mapping", "mapping", summary.Transport.MetadataMapping)
 		extension = ".m2t"
 		policy := options.Cut
 		if policy == "" {
@@ -169,6 +183,7 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 		result.Inspection = &summary
 	}
 	plans := make([]*media.OutputPlan, len(intervals))
+	logger.Info("Preflighting output filenames", "export_scenes", len(intervals))
 	if options.FilenamePattern != nil {
 		names := make(map[string]int, len(intervals))
 		missingDate := false
@@ -179,6 +194,17 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 			name, original, missing, err := renderFilename(pattern, source, extension, i+1, s.Recorded)
 			if err != nil {
 				return nil, fmt.Errorf("scene %d filename: %w", i+1, err)
+			}
+			if name != original+extension {
+				warning := fmt.Sprintf("scene %d filename normalized from %q to %q", i+1, original+extension, name)
+				result.Warnings = append(result.Warnings, warning)
+				logger.Warn(warning)
+			}
+			if missing && !missingDate {
+				missingDate = true
+				const warning = "unavailable recording date/time replaced with unknown in output filenames"
+				result.Warnings = append(result.Warnings, warning)
+				logger.Warn(warning)
 			}
 			key := strings.ToUpper(name)
 			if previous, found := names[key]; found {
@@ -191,13 +217,6 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 				return nil, fmt.Errorf("scene %d destination path is too long: %s", i+1, target)
 			}
 			result.Scenes[i].OutputFile = target
-			if name != original+extension {
-				result.Warnings = append(result.Warnings, fmt.Sprintf("scene %d filename normalized from %q to %q", i+1, original+extension, name))
-			}
-			missingDate = missingDate || missing
-		}
-		if missingDate {
-			result.Warnings = append(result.Warnings, "unavailable recording date/time replaced with unknown in output filenames")
 		}
 		summary.Warnings = result.Warnings
 	}
@@ -208,6 +227,16 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 		target := result.Scenes[i].OutputFile
 		if options.FilenamePattern == nil {
 			target = filepath.Join(directory, sceneFilename(source, s.Index, extension))
+		}
+		if logger.Enabled(ctx, slog.LevelInfo) {
+			attrs := []any{"scene", s.Index, "start_frame", s.StartFrame, "end_frame_exclusive", s.EndFrame, "file", target}
+			if s.Recorded != nil {
+				attrs = append(attrs, "recorded", *s.Recorded, "timestamp_precision", "second")
+			}
+			if s.StartTimecode != nil {
+				attrs = append(attrs, "start_timecode", *s.StartTimecode)
+			}
+			logger.Info("Planned scene", attrs...)
 		}
 		if err := a.CheckDestination(target, options.Overwrite); err != nil {
 			return nil, err
@@ -223,6 +252,11 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 			plan.Cut.DetectedStart = d.DetectedStart
 			plan.Cut.DetectedEnd = d.DetectedEnd
 			plan.Cut.Adjustment = d.Adjustment
+			if logger.Enabled(ctx, slog.LevelInfo) {
+				logger.Info("HDV cut", "scene", s.Index, "policy", d.Policy, "adjustment_frames", d.Adjustment,
+					"detected_start", d.DetectedStart, "detected_end_exclusive", d.DetectedEnd,
+					"independent", plan.Cut.Independent, "audio_adjustment_90k", plan.Cut.AudioAdjustment)
+			}
 		}
 		status := "not_started"
 		if preview {
@@ -258,6 +292,7 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 			}
 			exportErr = notify("writing", *s)
 			if exportErr == nil {
+				logger.Info("Writing scene", "scene", s.Index, "file", s.OutputFile)
 				exportErr = plan.Export(ctx, s.OutputFile, options.Overwrite)
 			}
 			if exportErr != nil {
@@ -266,6 +301,7 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 				break
 			}
 			s.Status, s.Verified = "written", true
+			logger.Info("Scene written and verified", "scene", s.Index, "file", s.OutputFile)
 			exportErr = notify("verified", *s)
 		}
 	}

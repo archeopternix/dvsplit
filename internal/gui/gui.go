@@ -1,6 +1,8 @@
 package gui
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,14 +15,20 @@ import (
 	"github.com/gogpu/gogpu"
 	"github.com/gogpu/ui/app"
 	"github.com/gogpu/ui/core/button"
+	"github.com/gogpu/ui/core/dialog"
+	"github.com/gogpu/ui/core/progress"
+	"github.com/gogpu/ui/core/progressbar"
 	"github.com/gogpu/ui/core/textfield"
 	"github.com/gogpu/ui/desktop"
 	"github.com/gogpu/ui/dnd"
+	"github.com/gogpu/ui/event"
 	"github.com/gogpu/ui/geometry"
+	"github.com/gogpu/ui/plugin"
 	"github.com/gogpu/ui/primitives"
 	"github.com/gogpu/ui/state"
 	"github.com/gogpu/ui/theme/material3"
 	"github.com/gogpu/ui/widget"
+	"golang.org/x/image/font/gofont/gomono"
 )
 
 const defaultPattern = "<name>_0000"
@@ -37,14 +45,31 @@ type window struct {
 	example     state.Signal[string]
 	status      state.Signal[string]
 	outputField *textfield.Widget
+	running     state.Signal[bool]
+	fraction    state.Signal[float64]
+	logPath     state.Signal[string]
+	excerpt     [recentLines]state.Signal[string]
+	spinner     *runSpinner
+
+	run         *runUpdates
+	runFrames   *gogpu.AnimationToken
+	latest      runUpdate
+	cancel      context.CancelFunc
+	closePrompt *dialog.Widget
+	cancelling  bool
+	quitAfter   bool
+	viewer      *logViewer
 }
 
 // Run opens the native desktop window and runs its event loop.
 func Run() error {
+	if err := plugin.NewDefaultPluginContext().Assets.LoadFont(monoFamily, gomono.TTF); err != nil {
+		return fmt.Errorf("load log font: %w", err)
+	}
 	config := gogpu.DefaultConfig().
 		WithTitle("dvsplit — Scene Splitter").
-		WithSize(740, 520).
-		WithMinSize(630, 490)
+		WithSize(740, 540).
+		WithMinSize(630, 535)
 	if runtime.GOOS == "windows" && os.Getenv("GOGPU_GRAPHICS_API") == "" {
 		config = config.WithGraphicsAPI(gogpu.GraphicsAPIVulkan)
 	}
@@ -57,6 +82,9 @@ func Run() error {
 		pattern:     state.NewSignal(defaultPattern),
 		example:     state.NewSignal(""),
 		status:      state.NewSignal(""),
+		running:     state.NewSignal(false),
+		fraction:    state.NewSignal(0.0),
+		logPath:     state.NewSignal(""),
 	}
 	w.ui = app.New(
 		app.WithWindowProvider(gpu),
@@ -66,7 +94,25 @@ func Run() error {
 	)
 	w.ui.SetRoot(w.mainView())
 	w.ui.Window().DndManager().RegisterTarget(w, geometry.NewRect(0, 0, 65536, 65536))
-	return desktop.Run(gpu, w.ui)
+	var closeErr error
+	gpu.OnSurfaceAvailable(func() {
+		closeErr = installCloseHandler(gpu.PrimaryWindow(), w.requestClose)
+		if closeErr != nil {
+			gpu.Quit()
+		}
+	})
+	gpu.OnUpdate(func(float64) { w.update() })
+	gpu.OnResize(func(int, int) {
+		if w.viewer != nil && w.viewer.follow {
+			w.viewer.scheduleTail()
+		}
+	})
+	err := desktop.Run(gpu, w.ui)
+	if w.run != nil {
+		w.cancel()
+		<-w.run.finished
+	}
+	return errors.Join(closeErr, err)
 }
 
 func (w *window) mainView() widget.Widget {
@@ -75,16 +121,18 @@ func (w *window) mainView() widget.Widget {
 		textfield.Placeholder("Source directory"),
 		textfield.A11yLabel("Output directory"),
 		textfield.OnChange(func(string) { w.settingsChanged() }),
+		textfield.DisabledFn(w.running.Get),
 		textfield.PainterOpt(material3.TextFieldPainter{Theme: w.theme}),
 	)
 	pattern := textfield.New(
 		textfield.ValueSignal(w.pattern),
 		textfield.A11yLabel("Output filename format"),
 		textfield.OnChange(func(string) { w.settingsChanged() }),
+		textfield.DisabledFn(w.running.Get),
 		textfield.PainterOpt(material3.TextFieldPainter{Theme: w.theme}),
 	)
-	browse := w.button("Browse…", button.Outlined, w.browseSource)
-	folder := w.button("Browse…", button.Outlined, w.browseOutput)
+	browse := w.button("Browse…", button.Outlined, w.browseSource, button.DisabledSignal(w.running))
+	folder := w.button("Browse…", button.Outlined, w.browseOutput, button.DisabledSignal(w.running))
 
 	drop := primitives.HBox(
 		primitives.Expanded(primitives.Box(
@@ -95,16 +143,31 @@ func (w *window) mainView() widget.Widget {
 	).Padding(14).Gap(12).CrossAlign(primitives.CrossAxisCenter).
 		Rounded(8).Background(widget.Hex(0xEDF4F8)).BorderStyle(1, widget.Hex(0xCCDDE7))
 
+	noStart := state.NewComputed(func() bool { return w.source == "" || w.running.Get() }, w.sourceLabel, w.running)
+	noCancel := state.NewComputed(func() bool { return !w.running.Get() }, w.running)
 	actions := primitives.HBox(
-		w.button("Simulation", button.Outlined, nil, button.Disabled(true)),
-		w.button("Split files", button.Filled, nil, button.Disabled(true)),
-		w.button("Cancel", button.TextOnly, nil, button.Disabled(true)),
+		w.button("Simulation", button.Outlined, func() { w.start(true) }, button.DisabledReadonlySignal(noStart)),
+		w.button("Split files", button.Filled, func() { w.start(false) }, button.DisabledReadonlySignal(noStart)),
+		w.button("Cancel", button.TextOnly, w.cancelRun, button.DisabledReadonlySignal(noCancel)),
 	).Gap(10)
 
-	logArea := primitives.Box(
-		primitives.Text("Processing log").Bold(),
-		primitives.Text("No runs yet").FontSize(13),
-	).Padding(12).Gap(6).BorderStyle(1, widget.Hex(0xD9E1E7)).Rounded(8)
+	spinner := progress.New(progress.Size(16), progress.Indeterminate(true))
+	spinner.SetRepaintBoundary(false)
+	w.spinner = &runSpinner{
+		Widget: spinner,
+		active: func() bool { return w.running.Get() && w.latest.total == 0 },
+	}
+	logArea := w.logPanel()
+	w.closePrompt = dialog.New(
+		dialog.Title("Cancel the run and close dvsplit?"),
+		dialog.Actions(
+			dialog.Action{Label: "Keep running", Default: true, Variant: dialog.VariantTextOnly},
+			dialog.Action{Label: "Cancel and close", OnClick: func() {
+				w.quitAfter = true
+				w.cancelRun()
+			}},
+		),
+	)
 
 	return primitives.Box(
 		drop,
@@ -114,9 +177,11 @@ func (w *window) mainView() widget.Widget {
 		pattern,
 		textLine(w.example, 13),
 		actions,
-		textLine(w.status, 14),
+		primitives.HBox(w.spinner, primitives.Expanded(textLine(w.status, 13))).Gap(6).
+			CrossAlign(primitives.CrossAxisCenter),
+		progressbar.New(progressbar.ValueSignal(w.fraction), progressbar.Height(4)),
 		primitives.Expanded(logArea),
-	).Padding(20).Gap(9).Background(widget.Hex(0xFBFCFD))
+	).Padding(16).Gap(8).Background(widget.Hex(0xFBFCFD))
 }
 
 func (w *window) button(label string, variant button.Variant, action func(), extra ...button.Option) *button.Widget {
@@ -131,7 +196,28 @@ func (w *window) button(label string, variant button.Variant, action func(), ext
 
 func textLine(value state.Signal[string], size float32) *primitives.BoxWidget {
 	text := primitives.Text("").ContentSignal(value).FontSize(size)
-	return primitives.HBox(primitives.Expanded(text)).Height(size + 7)
+	return primitives.HBox(primitives.Expanded(&clippedText{text})).Height(size + 7)
+}
+
+type clippedText struct{ *primitives.TextWidget }
+
+func (t *clippedText) Draw(ctx widget.Context, canvas widget.Canvas) {
+	canvas.PushClip(t.Bounds())
+	t.TextWidget.Draw(ctx, canvas)
+	canvas.PopClip()
+}
+
+type runSpinner struct {
+	*progress.Widget
+	active func() bool
+}
+
+func (s *runSpinner) Draw(ctx widget.Context, canvas widget.Canvas) {
+	if s.active() {
+		s.Widget.Draw(ctx, canvas)
+	} else {
+		canvas.DrawRect(s.Bounds(), widget.Hex(0xFBFCFD))
+	}
 }
 
 func (w *window) browseSource() {
@@ -171,13 +257,18 @@ func (w *window) selectSource(paths []string) {
 		return
 	}
 	path := paths[0]
+	volume := filepath.VolumeName(path)
+	extendedDrive := strings.HasPrefix(volume, `\\?\`) && len(volume) == 6 && volume[5] == ':'
+	if !filepath.IsAbs(path) || (runtime.GOOS == "windows" && strings.HasPrefix(volume, `\\`) && !extendedDrive) {
+		w.status.Set("Select a regular local file.")
+		return
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		w.status.Set(fmt.Sprintf("Open source: %v", err))
 		return
 	}
-	if !filepath.IsAbs(path) || !info.Mode().IsRegular() ||
-		(runtime.GOOS == "windows" && strings.HasPrefix(filepath.VolumeName(path), `\\`)) {
+	if !info.Mode().IsRegular() {
 		w.status.Set("Select a regular local file.")
 		return
 	}
@@ -205,17 +296,154 @@ func (w *window) settingsChanged() {
 	w.example.Set("Example: " + name)
 }
 
-func (w *window) CanAccept(data dnd.DragData) bool { return data.Kind == dnd.KindFile }
-func (w *window) DragEnter(dnd.DragData)           {}
-func (w *window) DragLeave()                       {}
+func (w *window) CanAccept(data dnd.DragData) bool {
+	return data.Kind == dnd.KindFile && w.run == nil && w.viewer == nil
+}
+func (w *window) DragEnter(dnd.DragData) {}
+func (w *window) DragLeave()             {}
 func (w *window) DragOver(dnd.DragData, geometry.Point) dnd.DropEffect {
 	return dnd.DropCopy
 }
 
 func (w *window) Drop(data dnd.DragData, _ geometry.Point) bool {
+	if !w.CanAccept(data) {
+		return false
+	}
 	files, ok := data.Payload.(dnd.FilePayload)
 	if ok {
 		w.selectSource(files.Paths)
 	}
 	return ok
+}
+
+func (w *window) start(simulation bool) {
+	if w.run != nil || w.source == "" {
+		return
+	}
+	output, pattern := w.output.Get(), w.pattern.Get()
+	if strings.TrimSpace(output) == "" {
+		w.status.Set("Enter an output directory.")
+		return
+	}
+	absolute, err := filepath.Abs(output)
+	if err != nil {
+		w.status.Set(err.Error())
+		return
+	}
+	w.settingsChanged()
+	w.cancelling = false
+	w.running.Set(true)
+	w.fraction.Set(0)
+	w.logPath.Set("")
+	for _, line := range w.excerpt {
+		line.Set("")
+	}
+	w.status.Set("Scanning metadata…")
+	w.spinner.SetNeedsRedraw(true)
+	w.latest = runUpdate{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	w.cancel = cancel
+	w.run = &runUpdates{finished: make(chan struct{})}
+	w.runFrames = w.gpu.StartAnimation()
+	go run(ctx, runSettings{w.source, absolute, pattern, simulation}, w.run)
+}
+
+func (w *window) update() {
+	if w.run != nil {
+		if latest, dirty := w.run.take(); dirty {
+			w.latest = latest
+			w.logPath.Set(latest.logPath)
+			for i, line := range latest.recent {
+				w.excerpt[i].Set(line)
+			}
+			if latest.total > 0 {
+				w.spinner.SetNeedsRedraw(true)
+				w.fraction.Set(float64(latest.completed) / float64(latest.total))
+				if !w.cancelling {
+					if latest.stage == "writing" {
+						w.status.Set(fmt.Sprintf("Writing scene %d of %d · %d verified", latest.completed+1, latest.total, latest.completed))
+					} else {
+						w.status.Set(fmt.Sprintf("Verified %d of %d scenes", latest.completed, latest.total))
+					}
+				}
+			}
+			if latest.done {
+				w.finishRun(latest)
+			}
+		}
+	}
+	if w.viewer != nil {
+		w.viewer.update(w.latest.logRevision)
+	}
+}
+
+func (w *window) finishRun(latest runUpdate) {
+	w.cancel()
+	w.cancel, w.run = nil, nil
+	w.runFrames.Stop()
+	w.runFrames = nil
+	w.running.Set(false)
+	w.spinner.SetNeedsRedraw(true)
+	if w.closePrompt.IsOpen() {
+		w.closePrompt.Close(w.ui.Window().Context())
+	}
+	switch {
+	case latest.cancelled:
+		w.status.Set(fmt.Sprintf("Cancelled · %d verified scenes", latest.completed))
+	case latest.err != nil:
+		w.status.Set(fmt.Sprintf("Run failed · %d verified · %s", latest.completed, latest.err))
+	default:
+		result := latest.result
+		if len(result.Scenes) > 0 {
+			w.example.Set("First planned file: " + filepath.Base(result.Scenes[0].OutputFile))
+		}
+		status := fmt.Sprintf("%d detected · %d planned", result.Detected, len(result.Scenes))
+		if latest.total > 0 {
+			status = fmt.Sprintf("%d detected · %d verified", result.Detected, latest.completed)
+		}
+		if len(result.Warnings) > 0 {
+			status += fmt.Sprintf(" · %d warnings in the log", len(result.Warnings))
+		}
+		w.status.Set(status)
+	}
+	if w.quitAfter {
+		w.gpu.Quit()
+	}
+}
+
+func (w *window) cancelRun() {
+	if w.cancel != nil {
+		w.cancelling = true
+		w.cancel()
+		w.status.Set("Cancelling…")
+	}
+}
+
+func (w *window) requestClose() bool {
+	if w.run == nil {
+		return true
+	}
+	if !w.quitAfter {
+		w.closePrompt.Show(w.ui.Window().Context())
+		w.gpu.RequestRedraw()
+	}
+	return false
+}
+
+type clickableLog struct {
+	*primitives.BoxWidget
+	open func()
+}
+
+func (p *clickableLog) Event(ctx widget.Context, e event.Event) bool {
+	if p.BoxWidget.Event(ctx, e) {
+		return true
+	}
+	if mouse, ok := e.(*event.MouseEvent); ok && mouse.MouseType == event.MouseRelease &&
+		mouse.Button == event.ButtonLeft && p.Bounds().Contains(mouse.Position) {
+		p.open()
+		return true
+	}
+	return false
 }
