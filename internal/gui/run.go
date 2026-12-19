@@ -4,123 +4,69 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
 	"dvsplit/internal/app"
 )
 
-const recentLines = 5
-
 type runSettings struct {
-	source, output, pattern string
-	simulation              bool
-}
-
-type runUpdate struct {
-	logPath          string
-	recent           [recentLines]string
-	logRevision      uint64
-	stage            string
-	completed, total int
-	done             bool
-	cancelled        bool
-	result           *app.SplitResult
-	err              error
-}
-
-// The worker publishes the latest snapshot. Only the event loop touches widgets.
-type runUpdates struct {
-	mu       sync.Mutex
-	snapshot runUpdate
-	dirty    bool
-	finished chan struct{}
-}
-
-func (u *runUpdates) publish(change func(*runUpdate)) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	change(&u.snapshot)
-	u.dirty = true
-}
-
-func (u *runUpdates) take() (runUpdate, bool) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	dirty := u.dirty
-	u.dirty = false
-	return u.snapshot, dirty
+	source, output string
+	naming         app.Naming
+	simulation     bool
 }
 
 type runLog struct {
-	file    *os.File
-	updates *runUpdates
-	err     error
+	file *os.File
+	err  error
 }
 
 func (l *runLog) Write(p []byte) (int, error) {
 	n, err := l.file.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
 		l.err = err
-		return n, err
 	}
-	line := strings.TrimSuffix(string(p), "\n")
-	l.updates.publish(func(u *runUpdate) {
-		if u.logRevision < recentLines {
-			u.recent[u.logRevision] = line
-		} else {
-			copy(u.recent[:], u.recent[1:])
-			u.recent[recentLines-1] = line
-		}
-		u.logRevision++
-	})
-	return n, nil
+	return n, err
 }
 
-func run(ctx context.Context, settings runSettings, updates *runUpdates) {
-	defer close(updates.finished)
+func optionsFor(source string) app.SplitOptions {
+	return app.SplitOptions{ScanOptions: app.ScanOptions{Mode: "auto", Threshold: 2 * time.Second}, Output: filepath.Dir(source), MinDuration: time.Second}
+}
+
+func run(ctx context.Context, settings runSettings, progress func(app.Progress) error) (*app.SplitResult, error) {
 	started := time.Now()
 	mode := "split"
 	if settings.simulation {
 		mode = "simulation"
 	}
 	var result *app.SplitResult
-	var cancelled bool
 	file, err := openRunLog(settings, started, mode)
 	if err == nil {
-		updates.publish(func(u *runUpdate) { u.logPath = file.Name() })
-		output := &runLog{file: file, updates: updates}
+		output := &runLog{file: file}
 		logger := slog.New(slog.NewTextHandler(output, nil)).With("mode", mode)
-		logger.Info("Run started", "source", settings.source, "output", settings.output, "pattern", settings.pattern)
+		logger.Info("Run started", "source", settings.source, "output", settings.output, "naming", settings.naming)
 		if output.err == nil {
-			options := app.SplitOptions{
-				ScanOptions: app.ScanOptions{Mode: "auto", Threshold: 2 * time.Second},
-				Output:      settings.output, MinDuration: time.Second, FilenamePattern: &settings.pattern, Logger: logger,
-			}
+			options := optionsFor(settings.source)
+			options.Naming = &settings.naming
+			options.Logger = logger
 			if settings.simulation {
 				result, err = app.Simulate(ctx, settings.source, options)
 			} else {
-				result, err = app.Split(ctx, settings.source, options, func(p app.Progress) error {
-					updates.publish(func(u *runUpdate) {
-						u.stage, u.total = p.Stage, p.Total
-						if p.Stage == "verified" {
-							u.completed++
-						}
-					})
-					return ctx.Err()
-				})
+				result, err = app.Split(ctx, settings.source, options, progress)
 			}
 		}
 		elapsed := time.Since(started).Round(time.Millisecond)
-		cancelled = onlyCancellation(err)
 		switch {
 		case output.err != nil:
-		case cancelled:
+		case onlyCancellation(err):
 			logger.Info("Run cancelled", "elapsed", elapsed)
 		case err != nil:
 			logger.Error("Run failed", "elapsed", elapsed, "error", err)
@@ -135,12 +81,9 @@ func run(ctx context.Context, settings runSettings, updates *runUpdates) {
 		}
 		if output.err != nil {
 			err = errors.Join(fmt.Errorf("write run log: %w", output.err), err)
-			cancelled = false
 		}
 	}
-	updates.publish(func(u *runUpdate) {
-		u.done, u.cancelled, u.result, u.err = true, cancelled, result, err
-	})
+	return result, err
 }
 
 // Export can join a cancellation with an independent cleanup failure.

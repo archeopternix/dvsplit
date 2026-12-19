@@ -1,462 +1,264 @@
 package gui
 
 import (
+	"bytes"
 	"context"
-	"errors"
 	"fmt"
+	"image"
+	"image/png"
+	"log"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"time"
 
-	splitapp "dvsplit/internal/app"
-
-	_ "github.com/gogpu/gg/gpu"
-	"github.com/gogpu/gogpu"
-	"github.com/gogpu/ui/app"
-	"github.com/gogpu/ui/core/button"
-	"github.com/gogpu/ui/core/dialog"
-	"github.com/gogpu/ui/core/progress"
-	"github.com/gogpu/ui/core/progressbar"
-	"github.com/gogpu/ui/core/textfield"
-	"github.com/gogpu/ui/desktop"
-	"github.com/gogpu/ui/dnd"
-	"github.com/gogpu/ui/event"
-	"github.com/gogpu/ui/geometry"
-	"github.com/gogpu/ui/plugin"
-	"github.com/gogpu/ui/primitives"
-	"github.com/gogpu/ui/state"
-	"github.com/gogpu/ui/theme/material3"
-	"github.com/gogpu/ui/widget"
-	"golang.org/x/image/font/gofont/gomono"
+	"dvsplit/img"
+	"dvsplit/internal/app"
+	y "github.com/archeopternix/goyui"
 )
 
-const defaultPattern = "<name>_0000"
+const amber = 0xffb541
 
-type window struct {
-	gpu   *gogpu.App
-	ui    *app.App
-	theme *material3.Theme
-
-	source      string
-	sourceLabel *scrollLine
-	output      state.Signal[string]
-	pattern     state.Signal[string]
-	example     state.Signal[string]
-	status      *scrollLine
-	outputField *textfield.Widget
-	running     state.Signal[bool]
-	fraction    state.Signal[float64]
-	logPath     state.Signal[string]
-	excerpt     [recentLines]state.Signal[string]
-	spinner     *runSpinner
-
-	run         *runUpdates
-	runFrames   *gogpu.AnimationToken
-	latest      runUpdate
-	cancel      context.CancelFunc
-	closePrompt *dialog.Widget
-	cancelling  bool
-	quitAfter   bool
-	viewer      *logViewer
+type wizard struct {
+	desktop         *y.App
+	icon            image.Image
+	picker          *y.PathPicker
+	plan            *app.SplitResult
+	cancel, dispose context.CancelFunc
+	done            chan struct{}
+	names           namingControls
+	progress        *y.Region
+	percent         y.Value[string]
 }
 
-// Run opens the native desktop window and runs its event loop.
+// Run opens the desktop wizard and waits for pending exports on shutdown.
 func Run() error {
-	if err := plugin.NewDefaultPluginContext().Assets.LoadFont(monoFamily, gomono.TTF); err != nil {
-		return fmt.Errorf("load log font: %w", err)
-	}
-	config := gogpu.DefaultConfig().
-		WithTitle("dvsplit — Scene Splitter").
-		WithSize(740, 540).
-		WithMinSize(630, 535)
-	if runtime.GOOS == "windows" && os.Getenv("GOGPU_GRAPHICS_API") == "" {
-		config = config.WithGraphicsAPI(gogpu.GraphicsAPIVulkan)
-	}
-	gpu := gogpu.NewApp(config)
-	theme := material3.New(widget.Hex(0x205D77))
-	w := &window{
-		gpu: gpu, theme: theme,
-		sourceLabel: newScrollLine("No source selected"),
-		output:      state.NewSignal(""),
-		pattern:     state.NewSignal(defaultPattern),
-		example:     state.NewSignal(""),
-		status:      newScrollLine(""),
-		running:     state.NewSignal(false),
-		fraction:    state.NewSignal(0.0),
-		logPath:     state.NewSignal(""),
-	}
-	w.ui = app.New(
-		app.WithWindowProvider(gpu),
-		app.WithPlatformProvider(gpu),
-		app.WithEventSource(gpu.EventSource()),
-		app.WithTheme(theme.AsTheme()),
-	)
-	w.ui.SetRoot(w.mainView())
-	w.ui.Window().DndManager().RegisterTarget(w, geometry.NewRect(0, 0, 65536, 65536))
-	var closeErr error
-	gpu.OnSurfaceAvailable(func() {
-		closeErr = installCloseHandler(gpu.PrimaryWindow(), w.requestClose)
-		if closeErr != nil {
-			gpu.Quit()
-		}
-	})
-	gpu.OnUpdate(func(float64) { w.update() })
-	gpu.OnResize(func(int, int) {
-		if w.viewer != nil && w.viewer.follow {
-			w.viewer.scheduleTail()
-		}
-	})
-	err := desktop.Run(gpu, w.ui)
-	if w.run != nil {
-		w.cancel()
-		<-w.run.finished
-	}
-	return errors.Join(closeErr, err)
-}
-
-func (w *window) mainView() widget.Widget {
-	w.outputField = textfield.New(
-		textfield.ValueSignal(w.output),
-		textfield.Placeholder("Source directory"),
-		textfield.A11yLabel("Output directory"),
-		textfield.OnChange(func(string) { w.settingsChanged() }),
-		textfield.DisabledFn(w.running.Get),
-		textfield.PainterOpt(material3.TextFieldPainter{Theme: w.theme}),
-	)
-	pattern := textfield.New(
-		textfield.ValueSignal(w.pattern),
-		textfield.A11yLabel("Output filename format"),
-		textfield.OnChange(func(string) { w.settingsChanged() }),
-		textfield.DisabledFn(w.running.Get),
-		textfield.PainterOpt(material3.TextFieldPainter{Theme: w.theme}),
-	)
-	browse := w.button("Browse…", button.Outlined, w.browseSource, button.DisabledSignal(w.running))
-	folder := w.button("Browse…", button.Outlined, w.browseOutput, button.DisabledSignal(w.running))
-
-	drop := primitives.HBox(
-		primitives.Expanded(primitives.Box(
-			primitives.Text("Drop a DV or HDV recording here").Bold().FontSize(17),
-			w.sourceLabel.view(),
-		).Gap(4)),
-		browse,
-	).Padding(14).Gap(12).CrossAlign(primitives.CrossAxisCenter).
-		Rounded(8).Background(widget.Hex(0xEDF4F8)).BorderStyle(1, widget.Hex(0xCCDDE7))
-
-	noStart := state.NewComputed(func() bool { return w.source == "" || w.running.Get() }, w.sourceLabel.value, w.running)
-	noCancel := state.NewComputed(func() bool { return !w.running.Get() }, w.running)
-	actions := primitives.HBox(
-		w.button("Simulation", button.Outlined, func() { w.start(true) }, button.DisabledReadonlySignal(noStart)),
-		w.button("Split files", button.Filled, func() { w.start(false) }, button.DisabledReadonlySignal(noStart)),
-		w.button("Cancel", button.TextOnly, w.cancelRun, button.DisabledReadonlySignal(noCancel)),
-	).Gap(10)
-
-	spinner := progress.New(progress.Size(16), progress.Indeterminate(true))
-	spinner.SetRepaintBoundary(false)
-	w.spinner = &runSpinner{
-		Widget: spinner,
-		active: func() bool { return w.running.Get() && w.latest.total == 0 },
-	}
-	logArea := w.logPanel()
-	w.closePrompt = dialog.New(
-		dialog.Title("Cancel the run and close dvsplit?"),
-		dialog.Actions(
-			dialog.Action{Label: "Keep running", Default: true, Variant: dialog.VariantTextOnly},
-			dialog.Action{Label: "Cancel and close", OnClick: func() {
-				w.quitAfter = true
-				w.cancelRun()
-			}},
-		),
-	)
-
-	return primitives.Box(
-		drop,
-		primitives.HBox(primitives.Text("Output").Bold(), primitives.Expanded(w.outputField), folder).
-			Gap(10).CrossAlign(primitives.CrossAxisCenter),
-		primitives.Text("Output filename format").Bold(),
-		pattern,
-		textLine(w.example, 13),
-		actions,
-		primitives.HBox(w.spinner, primitives.Expanded(w.status.view())).Gap(6).
-			CrossAlign(primitives.CrossAxisCenter),
-		progressbar.New(progressbar.ValueSignal(w.fraction), progressbar.Height(4)),
-		primitives.Expanded(logArea),
-	).Padding(16).Gap(8).Background(widget.Hex(0xFBFCFD))
-}
-
-func (w *window) button(label string, variant button.Variant, action func(), extra ...button.Option) *button.Widget {
-	options := []button.Option{
-		button.TextOpt(label),
-		button.VariantOpt(variant),
-		button.OnClick(action),
-		button.PainterOpt(material3.ButtonPainter{Theme: w.theme}),
-	}
-	return button.New(append(options, extra...)...)
-}
-
-func textLine(value state.Signal[string], size float32) *primitives.BoxWidget {
-	text := primitives.Text("").ContentSignal(value).FontSize(size)
-	return primitives.HBox(primitives.Expanded(&clippedText{text})).Height(size + 7)
-}
-
-type clippedText struct{ *primitives.TextWidget }
-
-func (t *clippedText) Draw(ctx widget.Context, canvas widget.Canvas) {
-	canvas.PushClip(t.Bounds())
-	t.TextWidget.Draw(ctx, canvas)
-	canvas.PopClip()
-}
-
-type runSpinner struct {
-	*progress.Widget
-	active func() bool
-}
-
-func (s *runSpinner) Draw(ctx widget.Context, canvas widget.Canvas) {
-	if s.active() {
-		s.Widget.Draw(ctx, canvas)
-	} else {
-		canvas.DrawRect(s.Bounds(), widget.Hex(0xFBFCFD))
-	}
-}
-
-func (w *window) browseSource() {
-	paths, err := w.gpu.ShowOpenFileDialog(gogpu.FileDialogOptions{
-		Title: "Choose a DV or HDV recording",
-		Filters: []gogpu.FileTypeFilter{
-			{Name: "DV and HDV recordings", Extensions: []string{"avi", "m2t", "ts", "mts", "m2ts", "mpg", "mpeg"}},
-			{Name: "All files", Extensions: []string{"*"}},
-		},
-	})
+	icon, err := png.Decode(bytes.NewReader(img.Icon))
 	if err != nil {
-		w.status.Set(err.Error())
-		return
+		return fmt.Errorf("decode icon: %w", err)
 	}
-	if len(paths) != 0 {
-		w.selectSource(paths)
+	d := y.NewDesktop("dvsplit", 960, 800, 760, 580)
+	if err := d.UseTheme(y.Fluent, true, amber); err != nil {
+		return err
 	}
-}
-
-func (w *window) browseOutput() {
-	paths, err := w.gpu.ShowOpenFileDialog(gogpu.FileDialogOptions{
-		Title: "Choose an output directory", Directory: true, InitialDirectory: w.output.Get(),
-	})
-	if err != nil {
-		w.status.Set(err.Error())
-		return
-	}
-	if len(paths) == 1 {
-		w.outputField.SetText(paths[0])
-		w.settingsChanged()
-	}
-}
-
-func (w *window) selectSource(paths []string) {
-	if len(paths) != 1 {
-		w.status.Set("Select exactly one local recording.")
-		return
-	}
-	path := paths[0]
-	volume := filepath.VolumeName(path)
-	extendedDrive := strings.HasPrefix(volume, `\\?\`) && len(volume) == 6 && volume[5] == ':'
-	if !filepath.IsAbs(path) || (runtime.GOOS == "windows" && strings.HasPrefix(volume, `\\`) && !extendedDrive) {
-		w.status.Set("Select a regular local file.")
-		return
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		w.status.Set(fmt.Sprintf("Open source: %v", err))
-		return
-	}
-	if !info.Mode().IsRegular() {
-		w.status.Set("Select a regular local file.")
-		return
-	}
-	w.source = path
-	w.sourceLabel.Set(path)
-	w.outputField.SetText(filepath.Dir(path))
-	w.settingsChanged()
-}
-
-func (w *window) settingsChanged() {
-	w.status.Set("")
-	w.fraction.Set(0)
-	w.latest.result = nil
-	if w.source == "" {
-		return
-	}
-	extension := ".avi"
-	switch strings.ToLower(filepath.Ext(w.source)) {
-	case ".m2t", ".ts", ".mts", ".m2ts", ".mpg", ".mpeg":
-		extension = ".m2t"
-	}
-	name, err := splitapp.ExampleFilename(w.pattern.Get(), w.source, extension)
-	if err != nil {
-		w.example.Set(err.Error())
-		return
-	}
-	w.example.Set("Example: " + name)
-}
-
-func (w *window) CanAccept(data dnd.DragData) bool {
-	return data.Kind == dnd.KindFile && w.run == nil && w.viewer == nil
-}
-func (w *window) DragEnter(dnd.DragData) {}
-func (w *window) DragLeave()             {}
-func (w *window) DragOver(dnd.DragData, geometry.Point) dnd.DropEffect {
-	return dnd.DropCopy
-}
-
-func (w *window) Drop(data dnd.DragData, _ geometry.Point) bool {
-	if !w.CanAccept(data) {
-		return false
-	}
-	files, ok := data.Payload.(dnd.FilePayload)
-	if ok {
-		w.selectSource(files.Paths)
-	}
-	return ok
-}
-
-func (w *window) start(simulation bool) {
-	if w.run != nil || w.source == "" {
-		return
-	}
-	output, pattern := w.output.Get(), w.pattern.Get()
-	if strings.TrimSpace(output) == "" {
-		w.status.Set("Enter an output directory.")
-		return
-	}
-	absolute, err := filepath.Abs(output)
-	if err != nil {
-		w.status.Set(err.Error())
-		return
-	}
-	w.settingsChanged()
-	w.cancelling = false
-	w.running.Set(true)
-	w.logPath.Set("")
-	for _, line := range w.excerpt {
-		line.Set("")
-	}
-	w.status.Set("Scanning metadata…")
-	w.spinner.SetNeedsRedraw(true)
-	w.latest = runUpdate{}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	w.cancel = cancel
-	w.run = &runUpdates{finished: make(chan struct{})}
-	w.runFrames = w.gpu.StartAnimation()
-	go run(ctx, runSettings{w.source, absolute, pattern, simulation}, w.run)
-}
-
-func (w *window) update() {
-	if w.run != nil {
-		if latest, dirty := w.run.take(); dirty {
-			w.latest = latest
-			w.logPath.Set(latest.logPath)
-			for i, line := range latest.recent {
-				w.excerpt[i].Set(line)
-			}
-			if latest.total > 0 {
-				w.spinner.SetNeedsRedraw(true)
-				w.fraction.Set(float64(latest.completed) / float64(latest.total))
-				if !w.cancelling {
-					if latest.stage == "writing" {
-						w.status.Set(fmt.Sprintf("Writing scene %d of %d · %d verified", latest.completed+1, latest.total, latest.completed))
-					} else {
-						w.status.Set(fmt.Sprintf("Verified %d of %d scenes", latest.completed, latest.total))
-					}
-				}
-			}
-			if latest.done {
-				w.finishRun(latest)
-			}
+	w := &wizard{desktop: d, icon: icon, names: newNamingControls()}
+	path := y.NewValue("")
+	w.picker = y.FilePicker(d, "Browse files…", path)
+	defer w.picker.AcceptWindowDrops(w.accepting)()
+	defer path.SubscribeForever(func(file string) {
+		if file != "" && w.accepting() {
+			path.Set("")
+			w.read(file)
 		}
-	}
-	if w.viewer != nil {
-		w.viewer.update(w.latest.logRevision)
-	}
-}
-
-func (w *window) finishRun(latest runUpdate) {
-	w.cancel()
-	w.cancel, w.run = nil, nil
-	w.runFrames.Stop()
-	w.runFrames = nil
-	w.running.Set(false)
-	w.spinner.SetNeedsRedraw(true)
-	if w.closePrompt.IsOpen() {
-		w.closePrompt.Close(w.ui.Window().Context())
-	}
-	switch {
-	case latest.cancelled:
-		w.status.Set(fmt.Sprintf("Cancelled · %d verified scenes", latest.completed))
-	case latest.err != nil:
-		w.status.Set(fmt.Sprintf("Run failed · %d verified · %s", latest.completed, latest.err))
-	default:
-		result := latest.result
-		planned := 0
-		for _, scene := range result.Scenes {
-			if scene.OutputFile != "" {
-				if planned == 0 {
-					w.example.Set("First planned file: " + filepath.Base(scene.OutputFile))
-				}
-				planned++
-			}
+	})()
+	w.source("")
+	if err := d.Post(context.Background(), func() {
+		if err := installWindowHooks(w); err != nil {
+			log.Print(err)
 		}
-		status := fmt.Sprintf("%d detected · %d planned", result.Detected, planned)
-		if latest.total > 0 {
-			status = fmt.Sprintf("%d detected · %d verified", result.Detected, latest.completed)
-		}
-		if len(result.PreflightIssues) > 0 {
-			status += fmt.Sprintf(" · %d preflight issues in the log", len(result.PreflightIssues))
-		}
-		if len(result.Warnings) > 0 {
-			status += fmt.Sprintf(" · %d warnings in the log", len(result.Warnings))
-		}
-		w.status.Set(status)
+	}); err != nil {
+		return err
 	}
-	if w.quitAfter {
-		w.quitAfter = false
-		if latest.err == nil || latest.cancelled {
-			w.gpu.Quit()
-		}
+	err = d.Run()
+	if w.dispose != nil {
+		w.dispose()
 	}
-}
-
-func (w *window) cancelRun() {
 	if w.cancel != nil {
-		w.cancelling = true
 		w.cancel()
-		w.status.Set("Cancelling…")
+		<-w.done
+	}
+	return err
+}
+
+func (w *wizard) accepting() bool { return w.plan == nil && w.cancel == nil }
+
+func (w *wizard) browse() {
+	if w.accepting() {
+		if err := w.picker.Choose(); err != nil {
+			w.source(err.Error())
+		}
 	}
 }
 
-func (w *window) requestClose() bool {
-	if w.run == nil {
-		return true
+func (w *wizard) stop() {
+	if w.cancel != nil {
+		w.cancel()
 	}
-	if !w.quitAfter {
-		w.closePrompt.Show(w.ui.Window().Context())
-		w.gpu.RequestRedraw()
-	}
-	return false
 }
 
-type clickableLog struct {
-	*primitives.BoxWidget
-	open func()
+func row(items ...y.Component) y.Component {
+	return y.Row().Gap(14).Align(y.Center).Children(items...)
 }
 
-func (p *clickableLog) Event(ctx widget.Context, e event.Event) bool {
-	if p.BoxWidget.Event(ctx, e) {
-		return true
+func spacer() y.Component { return y.Expanded(y.Text("")) }
+
+func panel(items ...y.Component) y.Component {
+	return y.Box(y.BoxStyle{Surface: y.Raised, Border: true, Radius: 12, PaddingX: 20, PaddingY: 16, Gap: 10, Align: y.Stretch}, items...)
+}
+
+func warning(message string) y.Component {
+	var lines []y.Component
+	line := ""
+	for _, word := range strings.Fields(message) {
+		if len(line)+len(word) > 74 && line != "" {
+			lines = append(lines, y.Text(line).MiddleEllipsis())
+			line = ""
+		}
+		line = strings.TrimSpace(line + " " + word)
 	}
-	if mouse, ok := e.(*event.MouseEvent); ok && mouse.MouseType == event.MouseRelease &&
-		mouse.Button == event.ButtonLeft && p.Bounds().Contains(mouse.Position) {
-		p.open()
-		return true
+	lines = append(lines, y.Text(line).MiddleEllipsis())
+	return y.Box(y.BoxStyle{Surface: y.AccentTint, Border: true, BorderColor: y.RGB(amber), Radius: 8, PaddingX: 14, PaddingY: 10}, lines...)
+}
+
+func (w *wizard) show(step string, body y.Component, actions ...y.Component) {
+	var content []y.Component
+	if step != "" {
+		content = append(content, y.Box(y.BoxStyle{PaddingX: 24, PaddingY: 12, Horizontal: true, Align: y.Center, Gap: 12},
+			y.Image(w.icon, "dvsplit", 38, 38, 8), y.Text("dvsplit").Bold().Size(21), spacer(), y.Text(step).Muted()), y.Separator())
+		body = y.ScrollContent(body, false, nil)
 	}
-	return false
+	bar := y.Box(y.BoxStyle{Surface: y.Raised, Horizontal: true, Align: y.Center, PaddingX: 24, PaddingY: 14, Gap: 12}, actions...)
+	content = append(content, y.Expanded(body), y.Separator(), bar)
+	if err := w.desktop.SetContent(y.Column().Align(y.Stretch).Children(content...)); err != nil {
+		w.desktop.ShowError("Build wizard", err)
+	}
+}
+
+func (w *wizard) source(message string) {
+	w.plan = nil
+	heading := "Drop a recording here"
+	if w.cancel != nil {
+		heading = "Reading container…"
+	}
+	title := y.Text(heading).Bold().Size(28)
+	if !wholeWindowClick {
+		title.OnActivate(w.browse)
+	}
+	center := func(c y.Component) y.Component { return row(spacer(), c, spacer()) }
+	items := []y.Component{spacer(), center(y.Image(w.icon, "Split film strip", 128, 128, 24)), center(title)}
+	if w.cancel == nil {
+		items = append(items, center(y.Text("Click anywhere to browse").Size(17).Muted()))
+	}
+	if message != "" {
+		items = append(items, warning(message))
+	}
+	items = append(items, center(y.Text("DV25 AVI   •   HDV transport stream  (M2T, MTS, M2TS, TS, MPG, MPEG)").Muted()), spacer())
+	target := y.Box(y.BoxStyle{Dashed: true, Border: true, Radius: 18, Gap: 16, Align: y.Center, BorderColor: y.RGB(amber)}, items...)
+	w.show("", y.Column().Padding(24).Align(y.Stretch).Children(y.Expanded(target)), spacer(), y.Button("Browse files…").Primary().Disabled(w.cancel != nil).OnClick(w.browse))
+}
+
+// Workers return a UI callback so all widget mutations stay on the event loop.
+func (w *wizard) start(work func(context.Context) func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	w.cancel, w.done = cancel, done
+	go func() {
+		defer close(done)
+		finish := work(ctx)
+		if err := w.desktop.Post(context.Background(), func() {
+			cancel()
+			w.cancel = nil
+			finish()
+		}); err != nil {
+			cancel()
+		}
+	}()
+}
+
+func (w *wizard) read(file string) {
+	w.start(func(ctx context.Context) func() {
+		var result *app.SplitResult
+		info, err := os.Stat(file)
+		if err == nil {
+			switch {
+			case !info.Mode().IsRegular():
+				err = fmt.Errorf("Choose a regular recording file.")
+			case strings.Trim(filepath.Ext(file), ".") == "":
+				err = fmt.Errorf("Missing file extension.")
+			case info.Size() < 12:
+				err = fmt.Errorf("The recording is empty or truncated.")
+			default:
+				result, err = app.Simulate(ctx, file, optionsFor(file))
+			}
+		}
+		return func() {
+			if err != nil {
+				w.source(err.Error())
+				return
+			}
+			w.plan = result
+			w.filenames("")
+		}
+	})
+	w.source("")
+}
+
+func (w *wizard) execute(sim bool) {
+	if w.cancel != nil {
+		return
+	}
+	n, err := w.names.selection()
+	if err == nil {
+		_, err = n.Preview(w.plan)
+	}
+	if err != nil {
+		w.names.showError(err)
+		return
+	}
+	settings := runSettings{source: w.plan.Source, output: w.plan.Output, naming: n, simulation: sim}
+	w.percent = y.NewValue("Reading container…   0%")
+	w.start(func(ctx context.Context) func() {
+		started := time.Now()
+		result, err := run(ctx, settings, func(p app.Progress) error {
+			if p.Stage == "verified" {
+				return w.desktop.Post(ctx, func() {
+					w.percent.Set(fmt.Sprintf("%d%%", 100*p.Scene.Index/p.Total))
+					if err := w.progress.Replace(w.timeline(p.Scene.Index)); err != nil {
+						log.Print(err)
+					}
+				})
+			}
+			return ctx.Err()
+		})
+		elapsed := time.Since(started).Round(time.Millisecond)
+		var size int64
+		if err == nil && !sim {
+			for _, s := range result.Scenes {
+				info, e := os.Stat(s.OutputFile)
+				if e != nil {
+					err = fmt.Errorf("read output size: %w", e)
+					break
+				}
+				size += info.Size()
+			}
+		}
+		return func() {
+			switch {
+			case onlyCancellation(err):
+				w.filenames("Cancelled. Verified files were kept.")
+			case err != nil:
+				w.filenames(err.Error())
+			default:
+				w.result(result, sim, size, elapsed)
+			}
+		}
+	})
+	w.filenames("")
+}
+
+func (w *wizard) result(r *app.SplitResult, sim bool, size int64, elapsed time.Duration) {
+	title := fmt.Sprintf("%d clips written   •   %d bytes", len(r.Scenes), size)
+	actions := []y.Component{spacer(), y.Button("Exit").Primary().OnClick(w.desktop.Close)}
+	if sim {
+		title = fmt.Sprintf("Simulation   •   %d clips planned   •   No media saved", len(r.Scenes))
+		actions = []y.Component{y.Button("Back").Primary().OnClick(func() { w.filenames("") }), spacer()}
+	}
+	items := []y.Component{y.Text(title).Bold().Size(23), y.Text(fmt.Sprintf("Source length  %s      Run time  %s", timecode(r.Format.Frames, r.Format), elapsed)), y.Text(r.Output).Muted().MiddleEllipsis()}
+	for _, issue := range r.PreflightIssues {
+		items = append(items, warning(issue.Error()))
+	}
+	for _, s := range r.Scenes {
+		items = append(items, row(y.Text(fmt.Sprintf("%03d", s.Index)).Muted(), y.Expanded(y.Text(filepath.Base(s.OutputFile)).MiddleEllipsis()), y.Text(s.Status).Muted()))
+	}
+	w.show("Step 3 of 3    /    Result", y.Column().Padding(24).Gap(12).Align(y.Stretch).Children(items...), actions...)
 }

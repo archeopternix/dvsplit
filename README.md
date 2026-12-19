@@ -33,7 +33,7 @@ dvsplit uses the pinned pure-Go [gompeg](https://github.com/archeopternix/gompeg
 `avi`/`dv`, `mpegts`, `mpeg2`, and `mp2` packages for media inspection. The pinned
 pure-Go `go-astits/v3` dependency supplies transport packet handling and passthrough.
 No CGO, FFmpeg, or other runtime tools are required.
-The Windows GUI uses GoGPU with Vulkan by default. It needs a Vulkan-capable
+The Windows wizard uses GoYUI, which uses GoGPU with Vulkan by default. It needs a Vulkan-capable
 graphics driver and runs without a separate GoGPU runtime. The desktop app was
 verified on Windows amd64. The desktop package documentation is available with
 `go doc ./internal/gui`.
@@ -47,20 +47,18 @@ Running a built executable requires no network access.
 
 ## Desktop GUI
 
-1. Drop one local DV or HDV recording into the window or choose it with **Browse**.
-2. Choose or edit the output directory and filename pattern. The initial output
-   directory is the source directory. The displayed example uses the extension
-   suggested by the source name until a scan determines the actual format.
-3. Choose **Simulation** to scan and preflight, or **Split files** to export and
-   verify the scenes. You can split directly. **Cancel** stops the run and keeps
-   scenes that finished verification.
+1. Drop a DV25 AVI or HDV transport recording onto the window or click to browse.
+   The wizard requires a filename extension and checks the recording contents.
+2. Combine a sequential number, recording timestamp and start frame. The wizard
+   previews up to three filenames and checks every clip for duplicate names.
+   Timestamp-only names can include a three-digit clip index. Missing timestamps
+   appear as `unknown`. The broadcast format uses `00` for the frame field.
+3. **Simulation** lists planned files and conflicts without saving media. Use
+   **Back** to adjust names. **Split files** writes verified clips beside the
+   source and reports the results. **Cancel** or Esc keeps completed clips.
 
-Simulation writes a run log and leaves the media and export directory untouched.
-The GUI rejects existing destinations. Each run writes a UTF-8 log to the
-selected output directory if it already exists and is writable. The fallback is
-`dvsplit/logs` under your user configuration directory, typically
-`%APPDATA%\dvsplit\logs` on Windows. Open the full log to view, scroll, or copy
-it. For large logs, **Earlier** and **Later** let you browse the entire file.
+Existing files are protected. Both modes write a UTF-8 log beside the source
+or fall back to `%APPDATA%\dvsplit\logs` on Windows.
 
 ## Usage
 

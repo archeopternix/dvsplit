@@ -6,7 +6,7 @@
             "type": "go",
             "request": "launch",
             "mode": "auto",
-            "program": "${workspaceFolder}/cmd/dvsplit",
+            "program": "${workspaceFolder}/cmd/dvsplit-gui",
             "cwd": "${workspaceFolder}",
             "args": [
                 "split",

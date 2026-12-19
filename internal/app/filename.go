@@ -13,6 +13,64 @@ type filenamePart struct {
 	token bool
 }
 
+// Naming composes wizard filenames. A zero width omits that number.
+type Naming struct {
+	Start, Digits, FrameDigits int
+	Timestamp, Prefix          string
+	ClipIndex                  bool
+}
+
+func (n Naming) render(source, ext string, offset int, frame int64, recorded *string) (string, string, bool, error) {
+	parts := []filenamePart{{"<name>", true}}
+	if n.Digits > 0 {
+		parts = append(parts, filenamePart{text: fmt.Sprintf("_%0*d", n.Digits, n.Start+offset)})
+	}
+	if n.Timestamp != "" {
+		stamp, err := parseFilenamePattern(n.Timestamp)
+		if err != nil {
+			return "", "", false, err
+		}
+		parts = append(parts, filenamePart{text: "_"})
+		if recorded == nil {
+			// A missing timestamp should contribute just one "unknown".
+			stamp = stamp[:1]
+		}
+		parts = append(parts, stamp...)
+	}
+	if n.FrameDigits > 0 {
+		parts = append(parts, filenamePart{text: fmt.Sprintf("_%s%0*d", n.Prefix, n.FrameDigits, frame)})
+	}
+	if n.ClipIndex {
+		parts = append(parts, filenamePart{text: fmt.Sprintf("_%03d", offset+1)})
+	}
+	return renderFilename(parts, source, ext, offset+1, recorded)
+}
+
+// Preview returns the first three filenames and checks the entire plan for collisions.
+func (n Naming) Preview(plan *SplitResult) ([]string, error) {
+	var preview []string
+	var collision error
+	seen := make(map[string]int)
+	for i, s := range plan.Scenes {
+		name, _, _, err := n.render(plan.Source, filepath.Ext(s.OutputFile), i, s.StartFrame, s.Recorded)
+		if err != nil {
+			return preview, err
+		}
+		if i < 3 {
+			preview = append(preview, name)
+		}
+		key := strings.ToUpper(name)
+		if previous := seen[key]; previous != 0 && collision == nil {
+			collision = fmt.Errorf("Clips %d and %d both use %q. Choose unique names.", previous, i+1, name)
+		}
+		seen[key] = i + 1
+		if collision != nil && len(preview) == 3 {
+			break
+		}
+	}
+	return preview, collision
+}
+
 func parseFilenamePattern(pattern string) ([]filenamePart, error) {
 	if strings.TrimSpace(pattern) == "" {
 		return nil, fmt.Errorf("filename pattern is empty")

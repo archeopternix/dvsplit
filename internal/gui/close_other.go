@@ -2,9 +2,6 @@
 
 package gui
 
-import "github.com/gogpu/gogpu"
+const wholeWindowClick = false
 
-func installCloseHandler(window *gogpu.Window, allowClose func() bool) error {
-	window.SetOnClose(allowClose)
-	return nil
-}
+func installWindowHooks(*wizard) error { return nil }

@@ -25,6 +25,7 @@ type SplitOptions struct {
 	Cut         string
 	// FilenamePattern is the output stem pattern. Nil keeps the CLI's default naming.
 	FilenamePattern *string
+	Naming          *Naming
 	Logger          *slog.Logger
 }
 
@@ -212,14 +213,21 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 		plans = make([]*media.OutputPlan, len(intervals))
 	}
 	logger.Info("Preflighting output filenames", "export_scenes", len(intervals))
-	if options.FilenamePattern != nil {
+	if options.FilenamePattern != nil || options.Naming != nil {
 		names := make(map[string]int, len(intervals))
 		missingDate := false
 		for i, s := range intervals {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			name, original, missing, err := renderFilename(pattern, source, extension, i+1, s.Recorded)
+			var name, original string
+			var missing bool
+			var err error
+			if options.Naming != nil {
+				name, original, missing, err = options.Naming.render(source, extension, i, s.StartFrame, s.Recorded)
+			} else {
+				name, original, missing, err = renderFilename(pattern, source, extension, i+1, s.Recorded)
+			}
 			if err != nil {
 				issue := fmt.Errorf("scene %d filename: %w", i+1, err)
 				if !collectIssues {
@@ -272,7 +280,7 @@ func split(ctx context.Context, source string, options SplitOptions, progress fu
 		scene := &result.Scenes[i]
 		scene.Scene = s
 		target := scene.OutputFile
-		if options.FilenamePattern == nil {
+		if options.FilenamePattern == nil && options.Naming == nil {
 			target = filepath.Join(directory, sceneFilename(source, s.Index, extension))
 		} else if target == "" {
 			scene.Status = "blocked"
