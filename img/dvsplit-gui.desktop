@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=dvsplit
+Exec=dvsplit-gui
+Icon=dvsplit-gui
+Terminal=false
+Categories=AudioVideo;Video;

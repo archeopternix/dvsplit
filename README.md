@@ -17,6 +17,22 @@ not create a scene; without usable metadata, the entire source becomes one scene
 
 ## Installation
 
+Download the GUI from [GitHub Releases](https://github.com/archeopternix/dvsplit/releases).
+Version tags such as `v1.0.0` publish GUI archives and SHA-256 hashes in `checksums.txt`.
+
+- **Windows amd64** — Extract the ZIP and run `dvsplit-gui.exe`.
+- **Linux amd64 or arm64** — Extract the matching tarball and run `./dvsplit-gui`.
+  To add the launcher and icon to your applications menu, run these commands
+  from the extracted directory with `~/.local/bin` on your desktop session's `PATH`.
+
+  ```sh
+  install -Dm755 dvsplit-gui ~/.local/bin/dvsplit-gui
+  install -Dm644 dvsplit-gui.png ~/.local/share/icons/hicolor/256x256/apps/dvsplit-gui.png
+  install -Dm644 dvsplit-gui.desktop ~/.local/share/applications/dvsplit-gui.desktop
+  ```
+
+### Build from source
+
 Install [Go](https://go.dev/dl/) 1.27 or newer, then run the Windows build script
 from the repository root. It builds the CLI and desktop GUI with CGO disabled.
 
