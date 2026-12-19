@@ -42,6 +42,8 @@ func (a *Source) Plan(start, end int64) (*OutputPlan, error) {
 	if err := a.ctx.Err(); err != nil {
 		return nil, fmt.Errorf("output configuration: %w", err)
 	}
+	// A readable source can have stream start or preroll values the writer
+	// cannot reproduce. Catch these during scan as well as split.
 	if err := avi.ValidateWriterConfig(avi.WriterConfig{Header: a.header}); err != nil {
 		return nil, fmt.Errorf("output configuration: %w", err)
 	}
@@ -180,6 +182,8 @@ func (p *OutputPlan) verify(ctx context.Context, f *os.File, digests [][]byte, s
 		n++
 	}
 	inspection := r.Inspection()
+	// We generate the output indexes and headers, so even diagnostics tolerated
+	// on input must block publication. Payload hashes cannot detect these errors.
 	if !inspection.Complete || inspection.IndexStatus != avi.IndexValid || len(inspection.Diagnostics) != 0 || inspection.SuppressedDiagnostics != 0 {
 		return fmt.Errorf("output index/diagnostic validation failed: %s, %v, %d suppressed", inspection.IndexStatus, inspection.Diagnostics, inspection.SuppressedDiagnostics)
 	}

@@ -2,34 +2,30 @@
 // without decoding their payloads. Content selects the reader; extensions are hints.
 // HDV metadata and cut constraints are described in transport.go/transportwrite.go.
 //
-// Reading traverses RIFF/AVIX media chunks using 64-bit offsets and bounded reads.
-// Frame counts come from sequential traversal, independent of optional indexes.
-// Legacy idx1 and OpenDML index layouts, references, and durations are checked;
-// malformed/unverified optional indexes and declared-count disagreements produce
-// warnings. gompeg/avi and gompeg/dv perform container and DV structure validation.
-// Invalid container boundaries, incomplete DV packets, ambiguous stream layouts,
-// and inconsistent profiles fail explicitly. Profiles come from validated VAUX
-// source packs; the first frame may lack one, but some frame must supply it.
-// Type-1 requires an iavs DVSD stream without separate audio; Type-2 requires one
-// vids DVSD stream and separate auds streams.
+// # DV25 AVI inspection
+//
+// gompeg/avi and gompeg/dv validate the container and DV frame structure.
+// The reader traverses the entire source to count frames and collect metadata,
+// including trailing INFO chunks. It reports optional index problems and
+// declared frame count discrepancies as warnings. Scene detection uses the
+// observed frames regardless of the input index.
 //
 // Metadata is collected from every subcode, VAUX, and AAUX metadata region.
-// Consistent VAUX date/time takes precedence over subcode, then audio fallback.
+// SMPTE timecode comes from subcode. Recording date and time prefer VAUX,
+// then subcode, then AAUX.
 // Fallback counterparts must agree with already selected date/time components.
 // Conflicting copies invalidate that source's field; disagreement between VAUX
 // and subcode is reported separately. Missing or invalid metadata does not stop
 // traversal. Calendar, BCD, frame, and NTSC drop-frame labels are validated.
 // Two-digit years default to 1970-2069; recording fields have no assigned timezone.
 //
+// # DV25 AVI export
+//
 // Exports preserve complete DV payloads, stream order/configuration, and recognized
 // INFO, strn, strd, and vprp metadata while rebuilding headers and indexes.
-// Source padding and unknown optional chunks are not copied. All DV frames
-// undergo full DIF block identifier checks; payloads and concealment flags are
-// never repaired. Small outputs use classic AVI; larger ones use OpenDML RIFF/AVIX
-// segments capped at 1 GiB. Planning retains only packet references, using memory
-// proportional to packet count rather than media payload size. The writer retains
-// bounded segment index state. Preflight validates output configuration without
-// filesystem writes.
+// Source padding and unknown optional chunks are not copied. Planning retains
+// packet references, so memory use scales with packet count. Preflight validates
+// the writer configuration and selected intervals without filesystem writes.
 //
 // Separate Type-2 audio must be PCM or extensible PCM with unambiguous timing.
 // Declared and payload sample totals must agree, with video/audio durations
@@ -37,10 +33,14 @@
 // consistent rounding to preserve the source endpoint without lost/duplicate
 // samples; each exported interval has less than one sample of duration error.
 //
-// Output is finalized and flushed to a temporary destination file, then reopened
+// # Verification and publication
+//
+// AVI output is finalized and flushed to a temporary destination file, then reopened
 // to validate streams, lengths, packet order, indexes, and separate DV/audio
-// SHA-256 hashes. Publication uses a hard link to avoid overwriting a raced target;
-// explicit overwrite uses rename after verification. Unsupported filesystems fail
+// SHA-256 hashes. HDV uses its own transport stream verification.
+//
+// Both formats use a hard link to prevent overwriting a file created after
+// preflight. Explicit overwrite uses rename after verification. Unsupported filesystems fail
 // explicitly. Cancellation/failure removes temporary output, preserving existing
 // destinations. Source aliases, symlinks, and directory targets are rejected.
 package media
