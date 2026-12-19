@@ -23,6 +23,7 @@ type OutputPlan struct {
 	source    *Source
 	packets   []packetRef
 	lengths   []int64
+	final     bool
 	transport *transportPlan
 	Cut       *CutInfo
 }
@@ -47,7 +48,7 @@ func (a *Source) Plan(start, end int64) (*OutputPlan, error) {
 	if err := avi.ValidateWriterConfig(avi.WriterConfig{Header: a.header}); err != nil {
 		return nil, fmt.Errorf("output configuration: %w", err)
 	}
-	p := &OutputPlan{source: a, lengths: make([]int64, len(a.header.Streams))}
+	p := &OutputPlan{source: a, lengths: make([]int64, len(a.header.Streams)), final: end == a.inspection.Frames}
 	starts, ends := make([]int64, len(p.lengths)), make([]int64, len(p.lengths))
 	video := a.summary.VideoStream
 	starts[video], ends[video] = start, end
@@ -182,10 +183,17 @@ func (p *OutputPlan) verify(ctx context.Context, f *os.File, digests [][]byte, s
 		n++
 	}
 	inspection := r.Inspection()
-	// We generate the output indexes and headers, so even diagnostics tolerated
-	// on input must block publication. Payload hashes cannot detect these errors.
-	if !inspection.Complete || inspection.IndexStatus != avi.IndexValid || len(inspection.Diagnostics) != 0 || inspection.SuppressedDiagnostics != 0 {
+	if !inspection.Complete || inspection.IndexStatus != avi.IndexValid || inspection.SuppressedDiagnostics != 0 {
 		return fmt.Errorf("output index/diagnostic validation failed: %s, %v, %d suppressed", inspection.IndexStatus, inspection.Diagnostics, inspection.SuppressedDiagnostics)
+	}
+	// Only the final interval can inherit a PCM endpoint discrepancy. Exact
+	// planned sample counts and payload hashes are still checked below.
+	for _, d := range inspection.Diagnostics {
+		if !p.final || d.Code != "pcm_duration" || !slices.ContainsFunc(p.source.inspection.Diagnostics, func(src avi.Diagnostic) bool {
+			return src.Code == d.Code && src.Stream == d.Stream
+		}) {
+			return fmt.Errorf("unexpected output diagnostic: %v", d)
+		}
 	}
 	if n != len(p.packets) || !slices.Equal(counts, p.lengths) || inspection.Frames != p.lengths[video] || inspection.Profile != p.source.inspection.Profile || inspection.DVType != p.source.inspection.DVType {
 		return fmt.Errorf("output format or stream lengths differ")

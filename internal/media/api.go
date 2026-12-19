@@ -28,10 +28,10 @@
 // the writer configuration and selected intervals without filesystem writes.
 //
 // Separate Type-2 audio must be PCM or extensible PCM with unambiguous timing.
-// Declared and payload sample totals must agree, with video/audio durations
-// differing by strictly less than one sample. Shared interval boundaries use
-// consistent rounding to preserve the source endpoint without lost/duplicate
-// samples; each exported interval has less than one sample of duration error.
+// Declared and observed sample totals must agree. Duration differences of at
+// least one sample produce a warning. Differences over one video frame fail.
+// Assuming a common start, interior cuts follow video timing and the final
+// clip retains the actual PCM endpoint without adding or dropping samples.
 //
 // # Verification and publication
 //

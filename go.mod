@@ -3,7 +3,7 @@ module dvsplit
 go 1.27.3
 
 require (
-	github.com/archeopternix/gompeg v0.0.0-20261119115742-f4d832ad5f50
+	github.com/archeopternix/gompeg v0.1.0
 	github.com/archeopternix/goyui v0.1.1
 	github.com/k-danil/go-astits/v3 v3.1.3
 	golang.org/x/sys v0.47.0

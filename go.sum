@@ -1,5 +1,5 @@
-github.com/archeopternix/gompeg v0.0.0-20261119115742-f4d832ad5f50 h1:8UCzFdZFU5PE8S0OWDnUEUhbSGpO50d4N0Tbl2NFQR4=
-github.com/archeopternix/gompeg v0.0.0-20261119115742-f4d832ad5f50/go.mod h1:AEADb34wmqVqDEum8kat3KdKj1HC5nnnbFSxd3xeI3U=
+github.com/archeopternix/gompeg v0.1.0 h1:svCcyQLvSr218pAzIIM2FLDVYkwbL8QbPddlGnddYzA=
+github.com/archeopternix/gompeg v0.1.0/go.mod h1:AEADb34wmqVqDEum8kat3KdKj1HC5nnnbFSxd3xeI3U=
 github.com/archeopternix/goyui v0.1.1 h1:cA4I/HZFD8MwQ6i2D0Fn4mZopdq9NUdekfupI69k2eo=
 github.com/archeopternix/goyui v0.1.1/go.mod h1:M2l50GPsv4uTHUtMar8N7edtG9I/PKuUZSpwaMqXvgI=
 github.com/coregx/signals v0.1.1 h1:YFDK5z35q2aSaJrVUEfuG31O5SpHqKyhadBnpUJrUko=

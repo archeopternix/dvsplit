@@ -87,6 +87,10 @@ go build -o dvsplit ./cmd/dvsplit
 | HDV MPEG-TS | Single-program, 188-byte transport streams with MPEG-2 video and optional MPEG-1 Layer II audio and private PES data. | `.m2t` |
 
 DV25 supports PAL (720×576 at 25 fps) and NTSC (720×480 at 30000/1001 fps).
+For Type-2 AVI, dvsplit warns if separate audio differs from video by at least
+one sample and accepts differences up to one video frame. The final clip
+keeps the original audio endpoint. This assumes both streams start together.
+
 For HDV, dvsplit uses Sony AUX recording timestamps to detect scenes at
 group-of-pictures (GOP) precision.
 
