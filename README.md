@@ -12,11 +12,22 @@ scenes before saving any clips.
 
 ## Desktop GUI
 
-[Download the desktop app](https://github.com/archeopternix/dvsplit/releases)
-and extract the archive for your system.
+Download the `dvsplit-gui_` archive for your system from
+[Releases](https://github.com/archeopternix/dvsplit/releases) and extract it.
 
 - **Windows (amd64)** — Run `dvsplit-gui.exe` with a Vulkan-capable graphics driver.
 - **Linux (amd64 or arm64)** — Run `./dvsplit-gui` from the extracted directory.
+
+### Install the Linux desktop launcher (optional)
+
+Run these commands from the extracted GUI directory. Make sure
+`~/.local/bin` is on your desktop session's `PATH`.
+
+```sh
+install -Dm755 dvsplit-gui ~/.local/bin/dvsplit-gui
+install -Dm644 dvsplit-gui.desktop ~/.local/share/applications/dvsplit-gui.desktop
+install -Dm644 dvsplit-gui.png ~/.local/share/icons/hicolor/256x256/apps/dvsplit-gui.png
+```
 
 ### Open a recording
 
@@ -59,6 +70,12 @@ when you're done.
 
 Use `scan` to preview a split and `split` to export the clips. Both commands
 accept the same options and support JSON output for scripts.
+
+Download the `dvsplit_` archive from [Releases](https://github.com/archeopternix/dvsplit/releases)
+for Windows (amd64) or Linux (amd64 or arm64). Extract it and run
+`.\dvsplit.exe --help` on Windows or `./dvsplit --help` on Linux.
+
+### Build from source
 
 Build the CLI from the repository root with [Go](https://go.dev/dl/) 1.27.3
 or newer. dvsplit uses the public [gompeg](https://github.com/archeopternix/gompeg)

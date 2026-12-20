@@ -1,4 +1,4 @@
-name: GUI release
+name: Release
 
 on:
   push:
@@ -8,41 +8,20 @@ permissions:
   contents: read
 
 jobs:
-  linux:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        arch: [amd64, arm64]
-    env:
-      CGO_ENABLED: "0"
-      GOARCH: ${{ matrix.arch }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - name: Package Linux GUI and desktop launcher
-        run: |
-          base="dvsplit-gui_${GITHUB_REF_NAME}_linux_${GOARCH}"
-          mkdir "$base"
-          go build -trimpath -ldflags "-s -w" -o "$base/dvsplit-gui" ./cmd/dvsplit-gui
-          cp LICENSE README.md img/dvsplit-gui.desktop "$base/"
-          cp img/dvsplit-icon-256.png "$base/dvsplit-gui.png"
-          tar -czf "$base.tar.gz" "$base"
-      # The reusable workflow collects dist-* artifacts for checksums and publication.
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-linux-${{ matrix.arch }}
-          path: dvsplit-gui_*.tar.gz
-          if-no-files-found: error
-
   release:
-    needs: linux
     permissions:
       contents: write
-    uses: archeopternix/go-build-workflows/.github/workflows/go-release.yml@ad1030e721ab364eceb6841952c46ee80999fec9 # v1
+    uses: archeopternix/go-build-workflows/.github/workflows/go-release.yml@6a0af0775d88a2efe1987d2d96d4a857033d65ad
     with:
       main-package: ./cmd/dvsplit-gui
       binary-name: dvsplit-gui
-      targets: windows/amd64
-      ldflags: "-s -w -H=windowsgui"
+      targets: linux/amd64 linux/arm64 windows/amd64
+      ldflags: "-s -w"
+      windows-gui: true
+      linux-desktop-name: dvsplit
+      linux-desktop-icon: img/dvsplit-icon-256.png
+      linux-desktop-categories: "AudioVideo;Video;"
+
+      second-main-package: ./cmd/dvsplit
+      second-binary-name: dvsplit
+      second-ldflags: "-s -w"
